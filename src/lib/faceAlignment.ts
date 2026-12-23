@@ -124,15 +124,10 @@ export function extractFiveKeypointsFromLandmarks(
     y: (p1.y + p2.y) * 0.5,
   });
 
-  // Use iris center landmarks (468, 473) when present, otherwise eye corner midpoints
-  const eyeA =
-    landmarks.length >= 474
-      ? toPx(468)
-      : midpoint(toPx(33), toPx(133));
-  const eyeB =
-    landmarks.length >= 474
-      ? toPx(473)
-      : midpoint(toPx(362), toPx(263));
+  // Use rigid anatomical eye-socket corners (33/133 and 362/263) rather than movable irises (468/473)
+  // so eye gaze shifts while turning head left/right never skew ArcFace 5-point alignment.
+  const eyeA = midpoint(toPx(33), toPx(133));
+  const eyeB = midpoint(toPx(362), toPx(263));
 
   const noseTip = toPx(1);
   const mouthA = toPx(61);
@@ -153,11 +148,23 @@ export function extractFiveKeypointsFromLandmarks(
   return [leftEye, rightEye, noseTip, leftMouth, rightMouth];
 }
 
+/**
+ * Estimates signed 3D head Yaw, Pitch, and Roll from rigid skull landmarks (immune to iris gaze).
+ * Sign convention (matching a standard CSS-mirrored front selfie preview):
+ *   yawDeg < 0 => User turned head to THEIR LEFT (moves toward left of mirrored screen)
+ *   yawDeg > 0 => User turned head to THEIR RIGHT (moves toward right of mirrored screen)
+ */
 export function estimatePoseFromLandmarks(
   landmarks: readonly Point3D[],
   frameWidth: number,
   frameHeight: number
-): { yawDeg: number; pitchDeg: number; rollDeg: number; faceWidthRatio: number; boundingBox: { x: number; y: number; width: number; height: number } } {
+): {
+  yawDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  faceWidthRatio: number;
+  boundingBox: { x: number; y: number; width: number; height: number };
+} {
   let minX = 1;
   let maxX = 0;
   let minY = 1;
@@ -173,9 +180,9 @@ export function estimatePoseFromLandmarks(
 
   const faceWidthPx = (maxX - minX) * frameWidth;
   const faceHeightPx = (maxY - minY) * frameHeight;
-  const faceWidthRatio = (maxX - minX);
+  const faceWidthRatio = maxX - minX;
 
-  const [leftEye, rightEye, nose] = extractFiveKeypointsFromLandmarks(
+  const [leftEye, rightEye] = extractFiveKeypointsFromLandmarks(
     landmarks,
     frameWidth,
     frameHeight
@@ -184,19 +191,39 @@ export function estimatePoseFromLandmarks(
   const rollRad = Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x);
   const rollDeg = (rollRad * 180) / Math.PI;
 
-  const eyeMidX = (leftEye.x + rightEye.x) * 0.5;
-  const eyeMidY = (leftEye.y + rightEye.y) * 0.5;
-  const interEyeDist = Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y) || 1;
+  // Rigid cheek/tragion landmarks (234 = viewer-left in unmirrored raw image, 454 = viewer-right)
+  const cheekA = landmarks[234];
+  const cheekB = landmarks[454];
+  const viewerLeftCheek = cheekA.x <= cheekB.x ? cheekA : cheekB;
+  const viewerRightCheek = cheekA.x <= cheekB.x ? cheekB : cheekA;
+  const nose = landmarks[1];
 
-  // Horizontal nose offset relative to eye midpoint estimates yaw angle
-  const yawRatio = (nose.x - eyeMidX) / (interEyeDist * 0.5);
-  const yawDeg = Math.max(-60, Math.min(60, yawRatio * 42));
+  // 1) True 3D X-Z skull rotation angle across the cheek axis (MediaPipe Z uses same scale as X)
+  const cheekDx = Math.max(0.04, viewerRightCheek.x - viewerLeftCheek.x);
+  const cheekDz = viewerLeftCheek.z - viewerRightCheek.z;
+  const yaw3dDeg = (Math.atan2(cheekDz, cheekDx) * 180) / Math.PI;
 
-  // Vertical nose distance relative to eye-to-chin span estimates pitch
-  const chinY = landmarks[152].y * frameHeight;
-  const eyeToChin = Math.max(1, chinY - eyeMidY);
-  const noseVerticalRatio = (nose.y - eyeMidY) / eyeToChin; // neutral ~ 0.36
-  const pitchDeg = Math.max(-45, Math.min(45, (noseVerticalRatio - 0.36) * 140));
+  // 2) 2D cheek-to-nose foreshortening ratio along the roll-compensated cheek axis
+  const cheekAxisX = viewerRightCheek.x - viewerLeftCheek.x;
+  const cheekAxisY = viewerRightCheek.y - viewerLeftCheek.y;
+  const cheekAxisLenSq = Math.max(1e-5, cheekAxisX * cheekAxisX + cheekAxisY * cheekAxisY);
+  // Normalized projection t in [0, 1] of nose onto [viewerLeftCheek -> viewerRightCheek]
+  const noseProjT =
+    ((nose.x - viewerLeftCheek.x) * cheekAxisX + (nose.y - viewerLeftCheek.y) * cheekAxisY) /
+    cheekAxisLenSq;
+  // Center is t = 0.5. Turning user's head LEFT moves nose toward viewerRightCheek (t > 0.5 => negative yaw)
+  const clampedSin = Math.max(-0.95, Math.min(0.95, (0.5 - noseProjT) * 2.15));
+  const yaw2dDeg = (Math.asin(clampedSin) * 180) / Math.PI;
+
+  // Fused 3D + 2D signed yaw (completely invariant to pupil/iris gaze)
+  const yawDeg = Math.max(-65, Math.min(65, yaw3dDeg * 0.6 + yaw2dDeg * 0.4));
+
+  // 3D forehead (10) to chin (152) pitch estimation
+  const forehead = landmarks[10];
+  const chin = landmarks[152];
+  const faceDy = Math.max(0.05, chin.y - forehead.y);
+  const faceDz = forehead.z - chin.z;
+  const pitchDeg = Math.max(-45, Math.min(45, (Math.atan2(faceDz, faceDy) * 180) / Math.PI));
 
   return {
     yawDeg,
@@ -294,16 +321,16 @@ export function alignFaceTo112Tensor(
   const pose = estimatePoseFromLandmarks(landmarks, frameWidth, frameHeight);
 
   let qualityIssue: string | null = null;
-  if (pose.faceWidthRatio < 0.14) {
+  if (pose.faceWidthRatio < 0.12) {
     qualityIssue = 'Step slightly closer to the camera';
-  } else if (brightness < 42) {
+  } else if (brightness < 40) {
     qualityIssue = 'Low lighting — face light source';
-  } else if (brightness > 238) {
+  } else if (brightness > 240) {
     qualityIssue = 'Strong glare detected — adjust angle';
-  } else if (sharpness < 18) {
+  } else if (sharpness < 15) {
     qualityIssue = 'Hold steady — image slightly blurry';
-  } else if (Math.abs(pose.rollDeg) > 28) {
-    qualityIssue = 'Keep head level';
+  } else if (Math.abs(pose.rollDeg) > 30) {
+    qualityIssue = 'Keep head upright (avoid tilting ear to shoulder)';
   }
 
   const sizeFactor = Math.min(1, pose.faceWidthRatio / 0.25);

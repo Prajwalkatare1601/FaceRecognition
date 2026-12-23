@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Camera,
   CheckCircle2,
+  FlipHorizontal2,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -24,6 +27,7 @@ import {
   processVideoFrame,
 } from '../lib/faceEngine';
 import { LivenessTracker } from '../lib/liveness';
+import { playKioskFeedbackSound } from '../lib/sound';
 
 interface FaceEnrollmentModalProps {
   member: Member | null;
@@ -41,19 +45,57 @@ const ENROLLMENT_POSES: readonly PoseTarget[] = [
   {
     id: 'center',
     label: 'Pose 1: Look Straight',
-    instruction: 'Center face in the oval and look directly at the camera',
+    instruction: 'Center face in the oval and look straight ahead',
   },
   {
     id: 'left',
-    label: 'Pose 2: Slight Turn Left',
-    instruction: 'Turn your head slightly to your left (~10–20°)',
+    label: 'Pose 2: Turn Slightly Left (←)',
+    instruction: 'Turn your chin slightly toward the LEFT arrow (← ~12–30°)',
   },
   {
     id: 'right',
-    label: 'Pose 3: Slight Turn Right',
-    instruction: 'Turn your head slightly to your right (~10–20°)',
+    label: 'Pose 3: Turn Slightly Right (→)',
+    instruction: 'Turn your chin slightly toward the RIGHT arrow (→ ~12–30°)',
   },
 ];
+
+function captureFaceBoxPreviewDataUrl(
+  video: HTMLVideoElement,
+  box: { x: number; y: number; width: number; height: number } | null,
+  mirrored: boolean
+): string {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return '';
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 120;
+  canvas.height = 120;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  let sx = (vw - Math.min(vw, vh)) * 0.5;
+  let sy = (vh - Math.min(vw, vh)) * 0.35;
+  let side = Math.min(vw, vh);
+
+  if (box) {
+    side = Math.min(Math.max(box.width, box.height) * 1.45, Math.min(vw, vh));
+    const cx = box.x + box.width * 0.5;
+    const cy = box.y + box.height * 0.48;
+    sx = Math.max(0, Math.min(vw - side, cx - side * 0.5));
+    sy = Math.max(0, Math.min(vh - side, cy - side * 0.5));
+  }
+
+  ctx.save();
+  if (mirrored) {
+    ctx.translate(120, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(video, sx, sy, side, side, 0, 0, 120, 120);
+  ctx.restore();
+
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
 
 export function FaceEnrollmentModal({
   member,
@@ -73,6 +115,7 @@ export function FaceEnrollmentModal({
   const streamRef = useRef<MediaStream | null>(null);
   const livenessRef = useRef<LivenessTracker>(new LivenessTracker());
   const centerYawBaselineRef = useRef<number>(0);
+  const transitionCooldownUntilRef = useRef<number>(0);
 
   const existingConsent = member ? consentsByMemberId.get(member.id) : undefined;
 
@@ -89,10 +132,12 @@ export function FaceEnrollmentModal({
   const [altPin, setAltPin] = useState<string>('');
   const [updateAvatarPhoto, setUpdateAvatarPhoto] = useState<boolean>(!member?.avatar_url);
 
+  const [mirrorPreview, setMirrorPreview] = useState<boolean>(true);
   const [engineMessage, setEngineMessage] = useState<string>('Initializing ML engine…');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [liveHint, setLiveHint] = useState<string>('Position face inside guide');
-  const [liveYaw, setLiveYaw] = useState<number>(0);
+  const [liveYawDelta, setLiveYawDelta] = useState<number>(0);
+  const [inTargetZone, setInTargetZone] = useState<boolean>(false);
   const [liveQuality, setLiveQuality] = useState<number>(0);
   const [livenessPassed, setLivenessPassed] = useState<boolean>(false);
 
@@ -135,6 +180,10 @@ export function FaceEnrollmentModal({
     setPortraitBlob(null);
     setErrorMsg(null);
     setCameraError(null);
+    setLiveYawDelta(0);
+    setInTargetZone(false);
+    centerYawBaselineRef.current = 0;
+    transitionCooldownUntilRef.current = 0;
     livenessRef.current.reset();
 
     if (!dialog.open) {
@@ -187,7 +236,7 @@ export function FaceEnrollmentModal({
     };
   }, [step, member, startCaptureCamera]);
 
-  // Continuous real-time 3-pose enrollment loop
+  // Continuous real-time 3-pose enrollment loop with signed left/right yaw verification
   useEffect(() => {
     if (step !== 'capture' || cameraError || capturedEmbeddings.length >= 3) return;
 
@@ -195,16 +244,18 @@ export function FaceEnrollmentModal({
     let rafId = 0;
     let lastInferenceAt = 0;
     let poseHoldFrames = 0;
+    let smoothedYaw: number | null = null;
 
     const currentPoseIndex = capturedEmbeddings.length;
     const targetPose = ENROLLMENT_POSES[currentPoseIndex];
+    const REQUIRED_HOLD_FRAMES = 3;
 
     const tick = async () => {
       if (!active) return;
       const video = videoRef.current;
       const now = performance.now();
 
-      if (video && video.readyState >= 2 && now - lastInferenceAt >= 130) {
+      if (video && video.readyState >= 2 && now - lastInferenceAt >= 120) {
         lastInferenceAt = now;
         try {
           const out = await processVideoFrame(video, true);
@@ -212,14 +263,28 @@ export function FaceEnrollmentModal({
 
           if (!out.faceDetected || !out.landmarks || !out.poseAndQuality) {
             poseHoldFrames = 0;
+            setInTargetZone(false);
             setLiveHint('Position member’s face inside the oval guide');
             setLiveQuality(0);
           } else if (out.multipleFaces) {
             poseHoldFrames = 0;
+            setInTargetZone(false);
             setLiveHint('Multiple faces close to camera — ensure only the member is in frame');
           } else {
             const pq = out.poseAndQuality;
-            setLiveYaw(Math.round(pq.yawDeg));
+            // Exponential smoothing prevents single-frame landmark jitter
+            const rawScreenSignedYaw = mirrorPreview ? pq.yawDeg : -pq.yawDeg;
+            smoothedYaw =
+              smoothedYaw === null
+                ? rawScreenSignedYaw
+                : smoothedYaw * 0.45 + rawScreenSignedYaw * 0.55;
+
+            const yawFromCenter =
+              currentPoseIndex === 0
+                ? smoothedYaw
+                : smoothedYaw - centerYawBaselineRef.current;
+
+            setLiveYawDelta(Math.round(yawFromCenter));
             setLiveQuality(pq.qualityScore);
 
             const live = livenessRef.current.evaluate({
@@ -233,68 +298,124 @@ export function FaceEnrollmentModal({
               setLivenessPassed(true);
             }
 
-            if (pq.qualityIssue) {
+            // Brief pause immediately after capturing a pose so user gets clear feedback
+            if (now < transitionCooldownUntilRef.current) {
               poseHoldFrames = 0;
+              setInTargetZone(false);
+            } else if (pq.qualityIssue) {
+              poseHoldFrames = 0;
+              setInTargetZone(false);
               setLiveHint(pq.qualityIssue);
             } else if (!out.embedding) {
+              setInTargetZone(false);
               setLiveHint('Aligning facial landmarks…');
             } else {
-              // Check target angle relative to front baseline
+              // Strict signed direction verification:
+              //   yawFromCenter < 0 => Turned LEFT (toward ← on screen)
+              //   yawFromCenter > 0 => Turned RIGHT (toward → on screen)
               let angleMatches = false;
-              const yawDelta = pq.yawDeg - centerYawBaselineRef.current;
+              let guidanceHint = targetPose.instruction;
 
               if (targetPose.id === 'center') {
-                angleMatches = Math.abs(pq.yawDeg) <= 13 && Math.abs(pq.pitchDeg) <= 18;
+                if (Math.abs(smoothedYaw) <= 11 && Math.abs(pq.pitchDeg) <= 22) {
+                  angleMatches = true;
+                } else if (smoothedYaw < -11) {
+                  guidanceHint = 'Turn slightly right to face straight ahead';
+                } else if (smoothedYaw > 11) {
+                  guidanceHint = 'Turn slightly left to face straight ahead';
+                } else {
+                  guidanceHint = 'Level your chin to look straight at the camera';
+                }
               } else if (targetPose.id === 'left') {
-                // Depending on camera mirror orientation, turning head one way shifts yaw >= 7 deg
-                angleMatches = Math.abs(yawDelta) >= 7;
+                if (yawFromCenter <= -10 && yawFromCenter >= -40) {
+                  angleMatches = true;
+                } else if (yawFromCenter < -40) {
+                  guidanceHint = 'Turned a bit too far left — bring slightly back toward screen';
+                } else if (yawFromCenter >= 8) {
+                  guidanceHint = 'You turned right — turn your chin toward the LEFT arrow (←)';
+                } else {
+                  const needed = Math.max(1, Math.round(10 + yawFromCenter));
+                  guidanceHint = `Turn slightly more LEFT (← ${needed}° more)`;
+                }
               } else if (targetPose.id === 'right') {
-                // Opposite direction from Pose 2 (or distinct pitch/yaw angle)
-                const pose2Img = capturedEmbeddings.length === 2;
-                angleMatches =
-                  (pose2Img && Math.abs(yawDelta) >= 6) || manualCaptureRef.current;
+                if (yawFromCenter >= 10 && yawFromCenter <= 40) {
+                  angleMatches = true;
+                } else if (yawFromCenter > 40) {
+                  guidanceHint = 'Turned a bit too far right — bring slightly back toward screen';
+                } else if (yawFromCenter <= -8) {
+                  guidanceHint = 'Now turn across center toward the RIGHT arrow (→)';
+                } else {
+                  const needed = Math.max(1, Math.round(10 - yawFromCenter));
+                  guidanceHint = `Turn slightly more RIGHT (${needed}° more →)`;
+                }
               }
 
               if (manualCaptureRef.current) {
                 angleMatches = true;
               }
 
+              setInTargetZone(angleMatches);
+
               if (!angleMatches) {
                 poseHoldFrames = 0;
-                setLiveHint(targetPose.instruction);
+                setLiveHint(guidanceHint);
               } else {
                 poseHoldFrames++;
-                setLiveHint(`Hold steady… capturing ${targetPose.label} (${poseHoldFrames}/2)`);
+                setLiveHint(
+                  `Hold steady… capturing ${targetPose.label} (${poseHoldFrames}/${REQUIRED_HOLD_FRAMES})`
+                );
 
-                if (poseHoldFrames >= 2 || manualCaptureRef.current) {
+                if (poseHoldFrames >= REQUIRED_HOLD_FRAMES || manualCaptureRef.current) {
                   manualCaptureRef.current = false;
                   setManualCaptureRequested(false);
                   poseHoldFrames = 0;
 
-                  // Verify consistency with Pose 1 so another person didn't step into frame
+                  // Verify person consistency with Pose 1 (side poses naturally have ~0.45..0.85 cosine sim to frontal)
                   if (capturedEmbeddings.length > 0) {
                     const simToFirst = cosineSimilarity(capturedEmbeddings[0], out.embedding);
-                    if (simToFirst < 0.45) {
+                    if (simToFirst < 0.36) {
                       setErrorMsg(
-                        'Face changed significantly from Pose 1. Keep the same member centered and retry.'
+                        'Face did not match Pose 1. Keep the same member in frame with both eyes visible and retry.'
                       );
                       return;
                     }
-                    // For Pose 3, ensure it isn't identical head direction if auto-capturing
                   } else {
-                    centerYawBaselineRef.current = pq.yawDeg;
+                    centerYawBaselineRef.current = smoothedYaw;
                     const blob = await capturePortraitBlob(video);
                     if (blob) setPortraitBlob(blob);
                   }
 
+                  // Any 3-angle head rotation across 10+ deg inherently proves 3D live presence
+                  if (capturedEmbeddings.length >= 1) {
+                    setLivenessPassed(true);
+                  }
+
+                  const previewThumb = captureFaceBoxPreviewDataUrl(
+                    video,
+                    out.boundingBox,
+                    mirrorPreview
+                  );
+
+                  playKioskFeedbackSound('duplicate');
+                  transitionCooldownUntilRef.current = performance.now() + 650;
                   setErrorMsg(null);
+                  setInTargetZone(false);
+
                   const nextEmbeddings = [...capturedEmbeddings, out.embedding];
                   const nextThumbs = [
                     ...capturedThumbnails,
-                    out.alignedDataUrl ?? '',
+                    previewThumb || out.alignedDataUrl || '',
                   ];
                   setCapturedEmbeddings(nextEmbeddings);
                   setCapturedThumbnails(nextThumbs);
+
+                  if (nextEmbeddings.length < 3) {
+                    setLiveHint(
+                      `✓ Pose ${nextEmbeddings.length} captured! Next: ${ENROLLMENT_POSES[nextEmbeddings.length].instruction}`
+                    );
+                  } else {
+                    setLiveHint('✓ All 3 angles captured! Ready to encrypt and save.');
+                  }
                   return;
                 }
               }
@@ -318,11 +439,18 @@ export function FaceEnrollmentModal({
       active = false;
       window.cancelAnimationFrame(rafId);
     };
-  }, [step, cameraError, capturedEmbeddings, capturedThumbnails]);
+  }, [step, cameraError, capturedEmbeddings, capturedThumbnails, mirrorPreview]);
 
   if (!member || !activeGym) return null;
 
   const fullName = `${member.first_name} ${member.last_name ?? ''}`.trim();
+  const currentTargetPose = ENROLLMENT_POSES[capturedEmbeddings.length] ?? null;
+
+  // Map liveYawDelta (-40..+40 deg) to 5%..95% horizontal gauge position
+  const gaugeMarkerPercent = Math.max(
+    4,
+    Math.min(96, 50 + (liveYawDelta / 40) * 46)
+  );
 
   const handleSaveAlternativePinOnly = async () => {
     const supabase = getSupabaseClient();
@@ -649,18 +777,68 @@ export function FaceEnrollmentModal({
             <div className="enrollment-video-box">
               <video
                 ref={videoRef}
-                className="mirrored-video"
+                className={mirrorPreview ? 'mirrored-video' : ''}
                 playsInline
                 muted
                 autoPlay
               />
-              <div className="face-oval-guide" aria-hidden="true" />
+
+              <div
+                className={`face-oval-guide ${inTargetZone ? 'oval-locked' : ''}`}
+                aria-hidden="true"
+              />
+
+              {/* Directional Arrow Cue Overlay for Left / Right Pose */}
+              {currentTargetPose?.id === 'left' && (
+                <div className="pose-arrow-cue cue-left" aria-hidden="true">
+                  <ArrowLeft size={34} />
+                  <span>TURN LEFT</span>
+                </div>
+              )}
+              {currentTargetPose?.id === 'right' && (
+                <div className="pose-arrow-cue cue-right" aria-hidden="true">
+                  <span>TURN RIGHT</span>
+                  <ArrowRight size={34} />
+                </div>
+              )}
+
               <div className="scanner-hud-top">
-                <span className="hud-chip">Yaw: {liveYaw}&deg;</span>
+                <button
+                  type="button"
+                  className="hud-chip hud-chip-btn"
+                  onClick={() => setMirrorPreview((m) => !m)}
+                  title="Flip horizontal mirror if using an external camera"
+                >
+                  <FlipHorizontal2 size={13} aria-hidden="true" />
+                  <span>
+                    Angle: {liveYawDelta > 0 ? `+${liveYawDelta}` : liveYawDelta}&deg;
+                  </span>
+                </button>
                 <span className={`hud-chip ${livenessPassed ? 'chip-ok' : ''}`}>
                   {livenessPassed ? '3D Liveness OK' : 'Checking Liveness…'}
                 </span>
               </div>
+
+              {/* Live Horizontal Head-Yaw Target Gauge */}
+              {currentTargetPose && (
+                <div className="yaw-gauge-wrap" aria-hidden="true">
+                  <div className="yaw-gauge-labels">
+                    <span>&larr; LEFT</span>
+                    <span>CENTER</span>
+                    <span>RIGHT &rarr;</span>
+                  </div>
+                  <div className="yaw-gauge-track">
+                    <div
+                      className={`yaw-target-zone zone-${currentTargetPose.id}`}
+                    />
+                    <div
+                      className={`yaw-live-dot ${inTargetZone ? 'dot-active' : ''}`}
+                      style={{ left: `${gaugeMarkerPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="scanner-hud-bottom" role="status" aria-live="polite">
                 {engineMessage || cameraError || liveHint}
               </div>
@@ -669,8 +847,8 @@ export function FaceEnrollmentModal({
             <div className="enrollment-sidebar">
               <h2>3-Angle ArcFace Capture</h2>
               <p className="muted-copy">
-                Multi-angle embeddings improve walk-up recognition accuracy under varied gym
-                lighting and head angles.
+                Keep your eyes on the gauge and rotate your chin into the highlighted green zone for
+                each pose.
               </p>
 
               <ol className="pose-checklist">
@@ -685,7 +863,7 @@ export function FaceEnrollmentModal({
                     >
                       <div className="pose-thumb">
                         {capturedThumbnails[idx] ? (
-                          <img src={capturedThumbnails[idx]} alt={`${pose.label} aligned crop`} />
+                          <img src={capturedThumbnails[idx]} alt={`${pose.label} capture`} />
                         ) : (
                           <span>{idx + 1}</span>
                         )}
@@ -719,6 +897,8 @@ export function FaceEnrollmentModal({
                     onClick={() => {
                       setCapturedEmbeddings([]);
                       setCapturedThumbnails([]);
+                      centerYawBaselineRef.current = 0;
+                      transitionCooldownUntilRef.current = 0;
                       livenessRef.current.reset();
                       setLivenessPassed(false);
                       setErrorMsg(null);

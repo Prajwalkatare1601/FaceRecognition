@@ -8,8 +8,10 @@ import {
 } from '../lib/crypto';
 import {
   ARCFACE_DST_112,
+  estimatePoseFromLandmarks,
   estimateSimilarityTransform2D,
   type Point2D,
+  type Point3D,
 } from '../lib/faceAlignment';
 import { matchEmbeddingAgainstGallery } from '../lib/faceEngine';
 import { LivenessTracker } from '../lib/liveness';
@@ -227,5 +229,51 @@ describe('SetMeFit Face — Security, Alignment, Liveness & 10-Member Gallery Ma
     });
     expect(blinkPeak.passed).toBe(true);
     expect(blinkPeak.blinkDetected).toBe(true);
+  });
+
+  it('distinguishes signed LEFT vs RIGHT 3D head yaw accurately regardless of iris eye gaze', () => {
+    function buildRotatedSkullLandmarks(yawDegInput: number, oppositeEyeGazeShift = 0): Point3D[] {
+      const rad = (yawDegInput * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+
+      // Rotate 3D skull point (X right in raw frame, Z away from camera)
+      // Convention: yawDegInput < 0 = user turns head LEFT => nose moves toward +X (viewer-right in raw frame)
+      // and viewer-left cheek (234, X < 0) moves closer to camera (negative Z).
+      const rot = (hx: number, hy: number, hz: number): Point3D => {
+        const theta = -rad; // turning left (yaw < 0) => theta > 0 rotates nose (hz < 0) toward +X
+        const rx = hx * Math.cos(theta) - hz * Math.sin(theta);
+        const rz = hx * Math.sin(theta) + hz * Math.cos(theta);
+        void cos;
+        void sin;
+        return { x: 0.5 + rx, y: 0.5 + hy, z: rz };
+      };
+
+      const lms: Point3D[] = Array.from({ length: 478 }, () => ({ x: 0.5, y: 0.5, z: 0 }));
+      lms[234] = rot(-0.16, 0.02, 0.02); // subject right cheek (viewer-left raw)
+      lms[454] = rot(0.16, 0.02, 0.02);  // subject left cheek (viewer-right raw)
+      lms[1] = rot(0, 0.01, -0.11);      // nose tip protruding toward camera
+      lms[33] = rot(-0.09, -0.05, -0.04);
+      lms[133] = rot(-0.04, -0.05, -0.04);
+      lms[362] = rot(0.04, -0.05, -0.04);
+      lms[263] = rot(0.09, -0.05, -0.04);
+      lms[61] = rot(-0.06, 0.09, -0.05);
+      lms[291] = rot(0.06, 0.09, -0.05);
+      lms[10] = rot(0, -0.16, -0.02);    // forehead
+      lms[152] = rot(0, 0.17, -0.02);    // chin
+
+      // Shift irises (468, 473) back toward camera to simulate keeping eyes on screen while turning head
+      lms[468] = { ...lms[33], x: (lms[33].x + lms[133].x) * 0.5 + oppositeEyeGazeShift };
+      lms[473] = { ...lms[362], x: (lms[362].x + lms[263].x) * 0.5 + oppositeEyeGazeShift };
+      return lms;
+    }
+
+    const straight = estimatePoseFromLandmarks(buildRotatedSkullLandmarks(0), 640, 480);
+    const leftTurn = estimatePoseFromLandmarks(buildRotatedSkullLandmarks(-20, -0.02), 640, 480);
+    const rightTurn = estimatePoseFromLandmarks(buildRotatedSkullLandmarks(20, 0.02), 640, 480);
+
+    expect(Math.abs(straight.yawDeg)).toBeLessThan(3);
+    expect(leftTurn.yawDeg).toBeLessThan(-14);
+    expect(rightTurn.yawDeg).toBeGreaterThan(14);
   });
 });
