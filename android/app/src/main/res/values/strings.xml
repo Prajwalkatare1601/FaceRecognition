@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SetMeFit Face</string>
+    <string name="title_activity_main">SetMeFit Face</string>
+    <string name="package_name">com.setmefit.facekiosk</string>
+    <string name="custom_url_scheme">com.setmefit.facekiosk</string>
+</resources>
