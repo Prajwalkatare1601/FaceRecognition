@@ -24,7 +24,7 @@ function AppShell(): React.JSX.Element {
   // Pre-warm ML engine in background as soon as vault is unlocked so Kiosk opens instantly
   useEffect(() => {
     if (session && activeGym && biometricKeyUnlocked) {
-      void initFaceEngine().catch(() => {});
+      void initFaceEngine().catch(() => { });
     }
   }, [session, activeGym, biometricKeyUnlocked]);
 
@@ -70,3 +70,5 @@ export default function App(): React.JSX.Element {
     </GymProvider>
   );
 }
+
+
