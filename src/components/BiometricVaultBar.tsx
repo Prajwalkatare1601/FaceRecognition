@@ -1,9 +1,10 @@
 import React, { useId, useState } from 'react';
-import { KeyRound, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { useGym } from '../context/GymContext';
 
 export function BiometricVaultBar(): React.JSX.Element | null {
   const {
+    connectionConfig,
     activeGym,
     biometricKeyUnlocked,
     biometricKeyError,
@@ -15,6 +16,7 @@ export function BiometricVaultBar(): React.JSX.Element | null {
   } = useGym();
 
   const [passphrase, setPassphrase] = useState<string>('');
+  const [showPassphrase, setShowPassphrase] = useState<boolean>(false);
   const [persistDevice, setPersistDevice] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
 
@@ -22,6 +24,14 @@ export function BiometricVaultBar(): React.JSX.Element | null {
   const persistId = useId();
 
   if (!activeGym) return null;
+
+  const projectRef = (() => {
+    try {
+      return connectionConfig?.url ? new URL(connectionConfig.url).hostname.split('.')[0] : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  })();
 
   const isFirstTimeVault = !kioskSettings?.key_verification_cipher;
 
@@ -74,6 +84,15 @@ export function BiometricVaultBar(): React.JSX.Element | null {
               ? 'Choose a passphrase (6+ chars) to encrypt all facial templates on-device with AES-256-GCM before storing in Supabase. Use this same passphrase on your Kiosk phone.'
               : 'Enter your Gym Biometric Passphrase to enroll new templates or unlock on-device Kiosk recognition.'}
           </p>
+          <p className="vault-sub" style={{ marginTop: 4, opacity: 0.85, fontSize: '0.75rem' }}>
+            Gym: <strong>{activeGym.name}</strong> &bull; Project: <code>{projectRef}</code>
+            {kioskSettings?.key_fingerprint && (
+              <>
+                {' '}
+                &bull; Key ID: <code>{kioskSettings.key_fingerprint.slice(0, 8)}</code>
+              </>
+            )}
+          </p>
         </div>
       </div>
 
@@ -85,7 +104,7 @@ export function BiometricVaultBar(): React.JSX.Element | null {
           <input
             id={passInputId}
             name="biometric_passphrase"
-            type="password"
+            type={showPassphrase ? 'text' : 'password'}
             required
             minLength={6}
             value={passphrase}
@@ -97,6 +116,15 @@ export function BiometricVaultBar(): React.JSX.Element | null {
             }
             autoComplete={isFirstTimeVault ? 'new-password' : 'current-password'}
           />
+          <button
+            type="button"
+            className="btn btn-ghost"
+            aria-label={showPassphrase ? 'Hide passphrase' : 'Show passphrase'}
+            aria-pressed={showPassphrase}
+            onClick={() => setShowPassphrase((v) => !v)}
+          >
+            {showPassphrase ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+          </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>
             <KeyRound size={16} aria-hidden="true" />
             {busy ? 'Deriving Key…' : isFirstTimeVault ? 'Initialize Vault' : 'Unlock Vault'}

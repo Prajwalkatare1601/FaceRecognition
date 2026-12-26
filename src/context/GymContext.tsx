@@ -33,6 +33,29 @@ const ACTIVE_GYM_STORAGE_KEY = 'setmefit_active_gym_id';
 const BIO_PASSPHRASE_SESSION_KEY = 'setmefit_device_bio_passphrase';
 const AUTO_KIOSK_STARTUP_KEY = 'setmefit_auto_kiosk_startup';
 
+function gymScopedPassphraseKey(gymId: string): string {
+  return `${BIO_PASSPHRASE_SESSION_KEY}:${gymId}`;
+}
+
+async function fetchAllPages<T>(
+  queryPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>
+): Promise<T[]> {
+  const PAGE_SIZE = 1000;
+  const all: T[] = [];
+  let page = 0;
+  while (true) {
+    const from = page * PAGE_SIZE;
+    const to = from + PAGE_SIZE - 1;
+    const { data, error } = await queryPage(from, to);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    all.push(...data);
+    if (data.length < PAGE_SIZE) break;
+    page++;
+  }
+  return all;
+}
+
 interface GymContextValue {
   connectionConfig: SupabaseConnectionConfig | null;
   configureConnection: (url: string, key: string) => void;
@@ -196,14 +219,48 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
     setDataError(null);
 
     try {
-      const { data: gymList, error: gymErr } = await supabase
-        .from('gyms')
-        .select('id, owner_id, name, slug, created_at')
-        .order('created_at', { ascending: true });
+      const uid = session.user.id;
+      const userEmail = (session.user.email ?? '').toLowerCase();
 
-      if (gymErr) throw gymErr;
+      // Resolve gyms owned by current user or where current user is active staff (safe even if RLS on gyms is disabled)
+      const [ownedGymsRes, staffRowsRes] = await Promise.all([
+        supabase
+          .from('gyms')
+          .select('id, owner_id, name, slug, created_at')
+          .eq('owner_id', uid)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('staff')
+          .select('gym_id, email, auth_user_id, role, status')
+          .eq('status', 'active'),
+      ]);
 
-      const loadedGyms = (gymList ?? []) as Gym[];
+      if (ownedGymsRes.error) throw ownedGymsRes.error;
+
+      let loadedGyms = (ownedGymsRes.data ?? []) as Gym[];
+
+      const staffGymIds = (staffRowsRes.data ?? [])
+        .filter(
+          (s: { gym_id?: string; auth_user_id?: string | null; email?: string | null }) =>
+            Boolean(s.gym_id) &&
+            (s.auth_user_id === uid || (userEmail && (s.email ?? '').toLowerCase() === userEmail))
+        )
+        .map((s: { gym_id: string }) => s.gym_id);
+
+      const missingStaffGymIds = staffGymIds.filter(
+        (id) => !loadedGyms.some((g) => g.id === id)
+      );
+
+      if (missingStaffGymIds.length > 0) {
+        const { data: extraGyms } = await supabase
+          .from('gyms')
+          .select('id, owner_id, name, slug, created_at')
+          .in('id', missingStaffGymIds);
+        if (extraGyms) {
+          loadedGyms = [...loadedGyms, ...(extraGyms as Gym[])];
+        }
+      }
+
       setGyms(loadedGyms);
 
       const targetGym =
@@ -223,8 +280,16 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
         setActiveGymId(targetGym.id);
       }
 
-      const [membersRes, consentsRes, templatesRes, settingsRes, attendanceRes] =
-        await Promise.all([
+      // Restore gym-scoped passphrase if saved on device
+      const scopedPass =
+        localStorage.getItem(gymScopedPassphraseKey(targetGym.id)) ??
+        localStorage.getItem(BIO_PASSPHRASE_SESSION_KEY);
+      if (scopedPass && scopedPass !== biometricPassphrase) {
+        setBiometricPassphrase(scopedPass);
+      }
+
+      const [mRows, cRows, tRows, settingsRes, attendanceRes] = await Promise.all([
+        fetchAllPages<Member>((from, to) =>
           supabase
             .from('members')
             .select(
@@ -232,37 +297,42 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
             )
             .eq('gym_id', targetGym.id)
             .is('deleted_at', null)
-            .order('first_name', { ascending: true }),
+            .order('first_name', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<MemberBiometricConsent>((from, to) =>
           supabase
             .from('member_biometric_consents')
             .select('*')
-            .eq('gym_id', targetGym.id),
+            .eq('gym_id', targetGym.id)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<MemberFaceTemplateRow>((from, to) =>
           supabase
             .from('member_face_templates')
             .select('*')
-            .eq('gym_id', targetGym.id),
-          supabase
-            .from('face_kiosk_settings')
-            .select('*')
             .eq('gym_id', targetGym.id)
-            .maybeSingle(),
-          supabase
-            .from('attendance_logs')
-            .select('*')
-            .eq('gym_id', targetGym.id)
-            .order('created_at', { ascending: false })
-            .limit(50),
-        ]);
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        supabase
+          .from('face_kiosk_settings')
+          .select('*')
+          .eq('gym_id', targetGym.id)
+          .maybeSingle(),
+        supabase
+          .from('attendance_logs')
+          .select('*')
+          .eq('gym_id', targetGym.id)
+          .order('created_at', { ascending: false })
+          .limit(50),
+      ]);
 
-      if (membersRes.error) throw membersRes.error;
-      if (consentsRes.error) throw consentsRes.error;
-      if (templatesRes.error) throw templatesRes.error;
       if (settingsRes.error) throw settingsRes.error;
       if (attendanceRes.error) throw attendanceRes.error;
 
-      const mRows = (membersRes.data ?? []) as Member[];
-      const cRows = (consentsRes.data ?? []) as MemberBiometricConsent[];
-      const tRows = (templatesRes.data ?? []) as MemberFaceTemplateRow[];
       const sRow = (settingsRes.data as FaceKioskSettings | null) ?? null;
       const aRows = (attendanceRes.data ?? []) as AttendanceLog[];
 
@@ -309,15 +379,26 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
           return;
         }
       }
-      const message =
+      const rawErr =
         err instanceof Error
           ? err.message
-          : 'Failed to load gym tables. Verify you ran 01_standalone_test_schema.sql in Supabase SQL Editor.';
+          : typeof err === 'object' && err && 'message' in err
+            ? String((err as { message: unknown }).message)
+            : '';
+      const isMissingBioTables =
+        rawErr.includes('member_face_templates') ||
+        rawErr.includes('member_biometric_consents') ||
+        rawErr.includes('face_kiosk_settings') ||
+        rawErr.includes('schema cache');
+      const message = isMissingBioTables
+        ? 'Biometric tables not found on this Supabase project yet. Run supabase/02_apexgym_live_integration.sql in your ApexGym Supabase SQL Editor.'
+        : rawErr ||
+          'Failed to load gym tables. Verify you ran 02_apexgym_live_integration.sql (or 01_standalone_test_schema.sql) in Supabase SQL Editor.';
       setDataError(message);
     } finally {
       setDataLoading(false);
     }
-  }, [session, activeGymId, setActiveGymId, refreshOutboxCount]);
+  }, [session, activeGymId, biometricPassphrase, setActiveGymId, refreshOutboxCount]);
 
   useEffect(() => {
     if (session) {
@@ -330,6 +411,54 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
       setDecryptedGallery([]);
     }
   }, [session, refreshGymData]);
+
+  // Real-time sync with ApexGym onboarding & profile updates (new members, face templates, consents, settings)
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase || !session || !activeGym?.id || !isOnline) return;
+
+    let debounceTimer: number | null = null;
+    const scheduleRefresh = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        void refreshGymData();
+      }, 650);
+    };
+
+    const gymFilter = `gym_id=eq.${activeGym.id}`;
+    const channel = supabase
+      .channel(`setmefit-kiosk-sync-${activeGym.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'member_face_templates', filter: gymFilter },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'member_biometric_consents', filter: gymFilter },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'members', filter: gymFilter },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'face_kiosk_settings', filter: gymFilter },
+        scheduleRefresh
+      )
+      .subscribe();
+
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      void supabase.removeChannel(channel);
+    };
+  }, [session, activeGym?.id, isOnline, refreshGymData]);
 
   // Auto-sync offline attendance queue whenever device comes online + periodic heartbeat
   const triggerOfflineSync = useCallback(async () => {
@@ -453,15 +582,22 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
         kioskSettings.key_verification_iv &&
         kioskSettings.key_verification_salt
       ) {
-        const valid = await verifyKeyAgainstSentinel({
-          passphrase: clean,
-          gymId: activeGym.id,
-          cipher: kioskSettings.key_verification_cipher,
-          iv: kioskSettings.key_verification_iv,
-          salt: kioskSettings.key_verification_salt,
-        });
-        if (!valid) {
-          setBiometricKeyError('Incorrect Gym Biometric Passphrase for this gym.');
+        try {
+          const valid = await verifyKeyAgainstSentinel({
+            passphrase: clean,
+            gymId: activeGym.id,
+            cipher: kioskSettings.key_verification_cipher,
+            iv: kioskSettings.key_verification_iv,
+            salt: kioskSettings.key_verification_salt,
+          });
+          if (!valid) {
+            setBiometricKeyError('Incorrect Gym Biometric Passphrase for this gym.');
+            return false;
+          }
+        } catch (err) {
+          setBiometricKeyError(
+            err instanceof Error ? err.message : 'Unable to verify biometric passphrase.'
+          );
           return false;
         }
       } else if (isOnline) {
@@ -499,8 +635,10 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
       setBiometricPassphrase(clean);
       if (persistOnDevice) {
         localStorage.setItem(BIO_PASSPHRASE_SESSION_KEY, clean);
+        localStorage.setItem(gymScopedPassphraseKey(activeGym.id), clean);
       } else {
         localStorage.removeItem(BIO_PASSPHRASE_SESSION_KEY);
+        localStorage.removeItem(gymScopedPassphraseKey(activeGym.id));
       }
       setBiometricKeyError(null);
       setBiometricKeyUnlocked(true);
@@ -514,7 +652,10 @@ export function GymProvider({ children }: { children: React.ReactNode }): React.
     setDecryptedGallery([]);
     setBiometricKeyUnlocked(false);
     localStorage.removeItem(BIO_PASSPHRASE_SESSION_KEY);
-  }, []);
+    if (activeGym?.id) {
+      localStorage.removeItem(gymScopedPassphraseKey(activeGym.id));
+    }
+  }, [activeGym?.id]);
 
   const bootstrapDemoGym = useCallback(
     async (gymName = 'SetMeFit Demo Gym') => {

@@ -3,6 +3,7 @@ import { GymProvider, useGym } from './context/GymContext';
 import { ConnectionAndAuthGate } from './components/ConnectionAndAuthGate';
 import { AdminDashboard } from './components/AdminDashboard';
 import { KioskScanner } from './components/KioskScanner';
+import { initFaceEngine } from './lib/faceEngine';
 
 function AppShell(): React.JSX.Element {
   const {
@@ -19,6 +20,13 @@ function AppShell(): React.JSX.Element {
     return params.get('mode') === 'kiosk' ? 'kiosk' : 'admin';
   });
   const [hasAutoLaunched, setHasAutoLaunched] = useState<boolean>(false);
+
+  // Pre-warm ML engine in background as soon as vault is unlocked so Kiosk opens instantly
+  useEffect(() => {
+    if (session && activeGym && biometricKeyUnlocked) {
+      void initFaceEngine().catch(() => {});
+    }
+  }, [session, activeGym, biometricKeyUnlocked]);
 
   // Automatic Kiosk Camera Startup when dedicated Android Kiosk boot is enabled
   useEffect(() => {

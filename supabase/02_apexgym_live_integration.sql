@@ -71,8 +71,14 @@ CREATE TABLE IF NOT EXISTS public.face_kiosk_settings (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Foreign-key & lookup indexes
 CREATE INDEX IF NOT EXISTS biometric_consents_gym_member_idx ON public.member_biometric_consents (gym_id, member_id);
+CREATE INDEX IF NOT EXISTS biometric_consents_member_id_idx ON public.member_biometric_consents (member_id);
+CREATE INDEX IF NOT EXISTS biometric_consents_recorded_by_idx ON public.member_biometric_consents (recorded_by) WHERE recorded_by IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS face_templates_gym_member_idx ON public.member_face_templates (gym_id, member_id);
+CREATE INDEX IF NOT EXISTS face_templates_member_id_idx ON public.member_face_templates (member_id);
+CREATE INDEX IF NOT EXISTS face_templates_enrolled_by_idx ON public.member_face_templates (enrolled_by) WHERE enrolled_by IS NOT NULL;
 
 -- 3. Consent Enforcement Triggers
 CREATE OR REPLACE FUNCTION public.enforce_biometric_consent_before_template()
@@ -168,25 +174,25 @@ BEGIN
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS "%s_select_gym" ON public.%I;', t, t);
     EXECUTE format(
-      'CREATE POLICY "%s_select_gym" ON public.%I FOR SELECT TO authenticated USING (public.user_can_manage_gym(gym_id));',
+      'CREATE POLICY "%s_select_gym" ON public.%I FOR SELECT TO authenticated USING ((SELECT public.user_can_manage_gym(gym_id)));',
       t, t
     );
 
     EXECUTE format('DROP POLICY IF EXISTS "%s_insert_gym" ON public.%I;', t, t);
     EXECUTE format(
-      'CREATE POLICY "%s_insert_gym" ON public.%I FOR INSERT TO authenticated WITH CHECK (public.user_can_manage_gym(gym_id));',
+      'CREATE POLICY "%s_insert_gym" ON public.%I FOR INSERT TO authenticated WITH CHECK ((SELECT public.user_can_manage_gym(gym_id)));',
       t, t
     );
 
     EXECUTE format('DROP POLICY IF EXISTS "%s_update_gym" ON public.%I;', t, t);
     EXECUTE format(
-      'CREATE POLICY "%s_update_gym" ON public.%I FOR UPDATE TO authenticated USING (public.user_can_manage_gym(gym_id)) WITH CHECK (public.user_can_manage_gym(gym_id));',
+      'CREATE POLICY "%s_update_gym" ON public.%I FOR UPDATE TO authenticated USING ((SELECT public.user_can_manage_gym(gym_id))) WITH CHECK ((SELECT public.user_can_manage_gym(gym_id)));',
       t, t
     );
 
     EXECUTE format('DROP POLICY IF EXISTS "%s_delete_gym" ON public.%I;', t, t);
     EXECUTE format(
-      'CREATE POLICY "%s_delete_gym" ON public.%I FOR DELETE TO authenticated USING (public.user_can_manage_gym(gym_id));',
+      'CREATE POLICY "%s_delete_gym" ON public.%I FOR DELETE TO authenticated USING ((SELECT public.user_can_manage_gym(gym_id)));',
       t, t
     );
   END LOOP;
@@ -335,6 +341,37 @@ BEGIN
 END;
 $$;
 
+REVOKE EXECUTE ON FUNCTION public.record_verified_attendance(
+  uuid, uuid, text, numeric, numeric, text, text, timestamptz, text, date
+) FROM PUBLIC, anon;
+
 GRANT EXECUTE ON FUNCTION public.record_verified_attendance(
   uuid, uuid, text, numeric, numeric, text, text, timestamptz, text, date
 ) TO authenticated;
+
+-- 7. Enable Supabase Realtime on biometric & attendance tables so faceScanner syncs instantly
+DO $$
+DECLARE
+  rt_table text;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    FOREACH rt_table IN ARRAY ARRAY[
+      'members',
+      'member_biometric_consents',
+      'member_face_templates',
+      'face_kiosk_settings',
+      'attendance_logs'
+    ]
+    LOOP
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = rt_table
+      ) THEN
+        EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I;', rt_table);
+      END IF;
+    END LOOP;
+  END IF;
+END $$;

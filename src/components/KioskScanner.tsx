@@ -158,25 +158,30 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
 
   const bootCameraAndEngine = useCallback(async () => {
     setCameraError(null);
-    setEngineLoadingText('Initializing MediaPipe 3D + ArcFace ONNX models…');
+    setEngineLoadingText('Starting camera & on-device AI…');
     try {
-      await initFaceEngine((stage) => setEngineLoadingText(stage));
       stopCameraStream(streamRef.current);
 
-      const cam = await startFrontCameraStream();
-      if (!cam.stream) {
-        setCameraError(cam.errorMessage ?? 'Front camera unavailable.');
-        setEngineLoadingText('');
-        return;
-      }
+      const camPromise = startFrontCameraStream().then(async (cam) => {
+        if (!cam.stream) {
+          setCameraError(cam.errorMessage ?? 'Front camera unavailable.');
+          return cam;
+        }
+        streamRef.current = cam.stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = cam.stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        return cam;
+      });
 
-      streamRef.current = cam.stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = cam.stream;
-        await videoRef.current.play().catch(() => {});
-      }
+      const enginePromise = initFaceEngine((stage) => setEngineLoadingText(stage));
+
+      const [cam] = await Promise.all([camPromise, enginePromise]);
       setEngineLoadingText('');
-      setHudHint('Ready — walk up and look at the camera');
+      if (cam.stream) {
+        setHudHint('Ready — walk up and look at the camera');
+      }
     } catch (err) {
       setEngineLoadingText('');
       setCameraError(

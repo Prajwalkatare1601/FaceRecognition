@@ -69,53 +69,57 @@ export async function initFaceEngine(
 
   initPromise = (async () => {
     try {
-      onStage?.('Loading MediaPipe 3D Face Landmarker WASM…');
-      const vision = await FilesetResolver.forVisionTasks('/wasm');
+      onStage?.('Loading MediaPipe 3D + ArcFace ONNX models…');
 
-      try {
-        landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: '/models/face_landmarker.task',
-            delegate: 'GPU',
-          },
-          runningMode: 'VIDEO',
-          numFaces: 2,
-          minFaceDetectionConfidence: 0.55,
-          minFacePresenceConfidence: 0.55,
-          minTrackingConfidence: 0.55,
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: false,
-        });
-        activeDelegate = 'GPU';
-      } catch {
-        // Automatic CPU fallback for Android WebViews with restricted WebGL2 drivers
-        landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: '/models/face_landmarker.task',
-            delegate: 'CPU',
-          },
-          runningMode: 'VIDEO',
-          numFaces: 2,
-          minFaceDetectionConfidence: 0.55,
-          minFacePresenceConfidence: 0.55,
-          minTrackingConfidence: 0.55,
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: false,
-        });
-        activeDelegate = 'CPU';
-      }
-
-      onStage?.('Loading ONNX MobileFaceNet ArcFace 512-D recognition model…');
       ort.env.wasm.wasmPaths = '/wasm/';
       // Single-thread SIMD avoids requiring COOP/COEP SharedArrayBuffer so cross-origin avatars load cleanly
       ort.env.wasm.numThreads = 1;
       ort.env.wasm.simd = true;
 
-      ortSession = await ort.InferenceSession.create('/models/w600k_mbf.onnx', {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-      });
+      const loadMediaPipe = async () => {
+        const vision = await FilesetResolver.forVisionTasks('/wasm');
+        try {
+          landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: '/models/face_landmarker.task',
+              delegate: 'GPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: 2,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: false,
+          });
+          activeDelegate = 'GPU';
+        } catch {
+          // Automatic CPU fallback for Android WebViews with restricted WebGL2 drivers
+          landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: '/models/face_landmarker.task',
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: 2,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: false,
+          });
+          activeDelegate = 'CPU';
+        }
+      };
 
+      const loadOnnx = async () => {
+        ortSession = await ort.InferenceSession.create('/models/w600k_mbf.onnx', {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+      };
+
+      await Promise.all([loadMediaPipe(), loadOnnx()]);
       onStage?.('On-device ML engine ready');
     } catch (err) {
       initPromise = null;

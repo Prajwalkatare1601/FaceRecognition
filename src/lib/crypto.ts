@@ -45,6 +45,11 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 async function importPassphraseMaterial(passphrase: string): Promise<CryptoKey> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API (crypto.subtle) is unavailable on this URL. Open the app via http://localhost (or HTTPS / Android APK) instead of a plain http://192.168.x.x LAN address.'
+    );
+  }
   return crypto.subtle.importKey(
     'raw',
     encoder.encode(passphrase.normalize('NFKC')),
@@ -249,6 +254,11 @@ export async function verifyKeyAgainstSentinel(params: {
   iv: string;
   salt: string;
 }): Promise<boolean> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error(
+      'Web Crypto API (crypto.subtle) is unavailable on this URL. Open the app via http://localhost (or HTTPS / Android APK) instead of a plain http://192.168.x.x LAN address.'
+    );
+  }
   try {
     const key = await deriveAesGcmKey(params.passphrase, params.gymId, base64ToBytes(params.salt));
     const aad = encoder.encode(`gym-sentinel:${params.gymId}`);
