@@ -1,13 +1,16 @@
 import React, { useId, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Building2,
   Camera,
   CheckCircle2,
   CloudOff,
-  LogOut,
+  Eye,
+  EyeOff,
+  KeyRound,
   Maximize2,
   Plus,
   RefreshCw,
-  ScanFace,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -18,9 +21,11 @@ import {
 import type { LivenessStrictness, Member, MemberStatus } from '../types/database';
 import { useGym } from '../context/GymContext';
 import { getSupabaseClient } from '../lib/supabase';
-import { hashPinCode } from '../lib/crypto';
-import { BiometricVaultBar } from './BiometricVaultBar';
+import { formatLocalDateISO } from '../lib/offlineStore';
+import { GymLogo } from './BrandLogo';
 import { FaceEnrollmentModal } from './FaceEnrollmentModal';
+import { ProfileMenu } from './ProfileMenu';
+import { ThemeToggle } from './ThemeToggle';
 
 interface AdminDashboardProps {
   onLaunchKiosk: () => void;
@@ -28,15 +33,15 @@ interface AdminDashboardProps {
 
 export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JSX.Element {
   const {
+    user,
     gyms,
     activeGym,
+    gymLogoUrl,
     setActiveGymId,
     members,
-    consentsByMemberId,
     templateRowsByMemberId,
     kioskSettings,
     recentAttendance,
-    biometricKeyUnlocked,
     isOnline,
     pendingOfflineCount,
     dataLoading,
@@ -60,7 +65,7 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const addMemberDialogRef = useRef<HTMLDialogElement | null>(null);
 
-  const [demoGymName, setDemoGymName] = useState<string>('SetMeFit Demo Gym');
+  const [demoGymName, setDemoGymName] = useState<string>('Zealeye Workspace');
   const [bootstrapping, setBootstrapping] = useState<boolean>(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -90,7 +95,20 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
     kioskSettings?.duplicate_cooldown_minutes ?? 180
   );
   const [exitPinInput, setExitPinInput] = useState<string>('');
+  const [showCurrentPin, setShowCurrentPin] = useState<boolean>(false);
+  const [isEditingPin, setIsEditingPin] = useState<boolean>(false);
+  const [showNewPin, setShowNewPin] = useState<boolean>(false);
+  const [updatingPin, setUpdatingPin] = useState<boolean>(false);
+  const [pinError, setPinError] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
+
+  React.useEffect(() => {
+    setShowCurrentPin(false);
+    setIsEditingPin(false);
+    setExitPinInput('');
+    setShowNewPin(false);
+    setPinError(null);
+  }, [activeGym?.id]);
 
   React.useEffect(() => {
     if (kioskSettings) {
@@ -107,7 +125,30 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
   const deleteTitleId = useId();
   const addMemberTitleId = useId();
 
+  const todayIso = useMemo(() => formatLocalDateISO(new Date()), []);
+  const [attendanceDateFilter, setAttendanceDateFilter] = useState<string>(todayIso);
+
   const enrolledCount = templateRowsByMemberId.size;
+  const enrollmentPct = members.length > 0 ? Math.round((enrolledCount / members.length) * 100) : 0;
+
+  // Strictly count today's member check-ins and currently checked-in members (not yet checked out)
+  const { todayCheckIns, currentlyInGym } = useMemo(() => {
+    const todaysMemberLogs = recentAttendance.filter(
+      (a) => a.date === todayIso && a.person_type === 'member' && Boolean(a.check_in)
+    );
+    const inGym = todaysMemberLogs.filter(
+      (a) => !a.check_out && a.status !== 'checked_out'
+    ).length;
+    return {
+      todayCheckIns: todaysMemberLogs.length,
+      currentlyInGym: inGym,
+    };
+  }, [recentAttendance, todayIso]);
+
+  const filteredAttendance = useMemo(() => {
+    if (!attendanceDateFilter) return recentAttendance;
+    return recentAttendance.filter((a) => a.date === attendanceDateFilter);
+  }, [recentAttendance, attendanceDateFilter]);
 
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -134,7 +175,7 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
     setActionNotice(null);
     try {
       await bootstrapDemoGym(demoGymName);
-      setActionNotice('Initialized test gym with 12 sample members (10 active/trial, 1 expired, 1 frozen).');
+      setActionNotice('Workspace initialized with starter membership plans and member profiles.');
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Failed to bootstrap demo gym.');
     } finally {
@@ -162,54 +203,12 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
         .eq('member_id', deletingMember.id);
       if (error) throw error;
 
-      await supabase
-        .from('member_biometric_consents')
-        .update({
-          consent_granted: false,
-          consent_method: 'revoked',
-          revoked_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq('gym_id', activeGym.id)
-        .eq('member_id', deletingMember.id);
-
       deleteDialogRef.current?.close();
       setDeletingMember(null);
       await refreshGymData();
-      setActionNotice('Biometric template deleted and consent revoked.');
+      setActionNotice('Biometric template deleted.');
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : 'Failed to delete biometric template.');
-    }
-  };
-
-  const handleQuickStatusChange = async (member: Member, nextStatus: MemberStatus) => {
-    if (!activeGym) return;
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-
-    const today = new Date();
-    let nextExpiry = member.plan_expires_on;
-    if (nextStatus === 'expired') {
-      const past = new Date(today);
-      past.setDate(past.getDate() - 5);
-      nextExpiry = past.toISOString().slice(0, 10);
-    } else if (
-      (nextStatus === 'active' || nextStatus === 'trial') &&
-      (!nextExpiry || nextExpiry < today.toISOString().slice(0, 10))
-    ) {
-      const future = new Date(today);
-      future.setDate(future.getDate() + 30);
-      nextExpiry = future.toISOString().slice(0, 10);
-    }
-
-    const { error } = await supabase
-      .from('members')
-      .update({ status: nextStatus, plan_expires_on: nextExpiry })
-      .eq('id', member.id)
-      .eq('gym_id', activeGym.id);
-
-    if (!error) {
-      await refreshGymData();
     }
   };
 
@@ -243,22 +242,65 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
     }
   };
 
+  const handleUpdateExitPin = async () => {
+    if (!activeGym) return;
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const trimmedPin = exitPinInput.trim();
+    if (!/^\d{4,8}$/.test(trimmedPin)) {
+      setPinError('Kiosk Exit PIN must be 4 to 8 numeric digits.');
+      return;
+    }
+
+    setUpdatingPin(true);
+    setPinError(null);
+    try {
+      const { error } = await supabase.from('face_kiosk_settings').upsert(
+        {
+          gym_id: activeGym.id,
+          match_threshold: kioskSettings?.match_threshold ?? thresholdInput,
+          liveness_strictness: kioskSettings?.liveness_strictness ?? strictnessInput,
+          prevent_same_day_duplicate:
+            kioskSettings?.prevent_same_day_duplicate ?? sameDayDupInput,
+          duplicate_cooldown_minutes:
+            kioskSettings?.duplicate_cooldown_minutes ?? cooldownInput,
+          kiosk_exit_pin: trimmedPin,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'gym_id' }
+      );
+      if (error) throw error;
+
+      setExitPinInput('');
+      setIsEditingPin(false);
+      setShowNewPin(false);
+      setShowCurrentPin(false);
+      await refreshGymData();
+      setActionNotice('Kiosk Exit Admin PIN updated.');
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Failed to update Kiosk Exit PIN.');
+    } finally {
+      setUpdatingPin(false);
+    }
+  };
+
   const handleSaveKioskSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeGym) return;
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
-    if (exitPinInput.trim() && !/^\d{4,8}$/.test(exitPinInput.trim())) {
+    const trimmedPin = isEditingPin ? exitPinInput.trim() : '';
+    if (trimmedPin && !/^\d{4,8}$/.test(trimmedPin)) {
+      setPinError('Kiosk Exit PIN must be 4 to 8 numeric digits.');
       setActionNotice('Kiosk Exit PIN must be 4 to 8 numeric digits.');
       return;
     }
 
     setSavingSettings(true);
     try {
-      const exitPinHash = exitPinInput.trim()
-        ? await hashPinCode(exitPinInput.trim(), `kiosk-exit:${activeGym.id}`)
-        : kioskSettings?.kiosk_exit_pin_hash ?? null;
+      const nextExitPin = trimmedPin || kioskSettings?.kiosk_exit_pin || null;
 
       const { error } = await supabase.from('face_kiosk_settings').upsert(
         {
@@ -267,18 +309,19 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
           liveness_strictness: strictnessInput,
           prevent_same_day_duplicate: sameDayDupInput,
           duplicate_cooldown_minutes: cooldownInput,
-          kiosk_exit_pin_hash: exitPinHash,
-          key_verification_cipher: kioskSettings?.key_verification_cipher ?? null,
-          key_verification_iv: kioskSettings?.key_verification_iv ?? null,
-          key_verification_salt: kioskSettings?.key_verification_salt ?? null,
-          key_fingerprint: kioskSettings?.key_fingerprint ?? null,
+          kiosk_exit_pin: nextExitPin,
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'gym_id' }
       );
       if (error) throw error;
 
-      setExitPinInput('');
+      if (trimmedPin) {
+        setExitPinInput('');
+        setIsEditingPin(false);
+        setShowNewPin(false);
+        setPinError(null);
+      }
       await refreshGymData();
       setActionNotice('Kiosk recognition, liveness, and security settings saved.');
     } catch (err) {
@@ -292,23 +335,25 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
     <div className="admin-layout">
       <header className="admin-topbar">
         <div className="topbar-brand">
-          <div className="brand-icon">
-            <ScanFace size={22} aria-hidden="true" />
+          <div className={`brand-icon${gymLogoUrl ? ' has-custom-logo' : ''}`}>
+            <GymLogo logoUrl={gymLogoUrl} gymName={activeGym?.name} size={24} />
           </div>
           <div>
-            <span className="brand-title">SetMeFit Face</span>
-            <span className="brand-tag">AI Biometric Attendance Console</span>
+            <span className="brand-title">{activeGym?.name ?? 'Zealeye'}</span>
+            <span className="brand-tag">
+              {activeGym ? 'Zealeye AI Attendance' : 'Intelligent AI-Powered Attendance'}
+            </span>
           </div>
         </div>
 
         <div className="topbar-controls">
           {gyms.length > 1 && activeGym && (
             <label className="gym-switcher">
-              <span className="visually-hidden">Select active gym</span>
+              <span className="visually-hidden">Select active organization</span>
               <select
                 value={activeGym.id}
                 onChange={(e) => setActiveGymId(e.target.value)}
-                aria-label="Active gym"
+                aria-label="Active organization"
               >
                 {gyms.map((g) => (
                   <option key={g.id} value={g.id}>
@@ -330,27 +375,26 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
 
           <button
             type="button"
-            className="btn btn-primary"
-            disabled={!activeGym || !biometricKeyUnlocked}
-            title={
-              !biometricKeyUnlocked
-                ? 'Unlock the Biometric Vault below before launching Kiosk Scanner'
-                : 'Launch full-screen Android front-camera attendance scanner'
-            }
+            className="btn btn-primary btn-kiosk-launch"
+            disabled={!activeGym}
+            title="Launch full-screen front-camera attendance scanner"
             onClick={onLaunchKiosk}
           >
             <Maximize2 size={16} aria-hidden="true" />
-            Launch Kiosk Scanner
+            <span>Launch Kiosk</span>
           </button>
 
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => void signOut()}
-          >
-            <LogOut size={16} aria-hidden="true" />
-            Sign Out
-          </button>
+          <div className="topbar-divider" aria-hidden="true" />
+
+          <ThemeToggle />
+
+          <ProfileMenu
+            userEmail={user?.email}
+            gymName={activeGym?.name}
+            gymLogoUrl={gymLogoUrl}
+            onOpenSettings={() => setActiveTab('settings')}
+            onSignOut={() => void signOut()}
+          />
         </div>
       </header>
 
@@ -376,17 +420,17 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
 
         {!dataLoading && gyms.length === 0 ? (
           <section className="bootstrap-card">
-            <Sparkles size={30} className="icon-emerald" aria-hidden="true" />
-            <h1>Initialize Your Test Gym &amp; 12 Sample Members</h1>
+            <div className="bootstrap-icon-wrap">
+              <Sparkles size={28} className="icon-emerald" aria-hidden="true" />
+            </div>
+            <h1>Create Your Zealeye Workspace</h1>
             <p className="muted-copy">
-              Your test Supabase database has 0 gyms for this account. Click below to automatically
-              create a test gym with 3 membership plans and 12 sample member profiles (10
-              Active/Trial ready for Milestone 1 facial enrollment, plus 1 Expired and 1 Frozen
-              member to test expired-membership blocking).
+              No organization workspace is linked to this account yet. Create your workspace below
+              to initialize membership plans and start enrolling members for AI-powered attendance.
             </p>
             <form className="bootstrap-form" onSubmit={handleBootstrap}>
               <label htmlFor="demo-gym-name" className="visually-hidden">
-                Test Gym Name
+                Workspace Name
               </label>
               <input
                 id="demo-gym-name"
@@ -398,51 +442,66 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
               />
               <button type="submit" className="btn btn-primary" disabled={bootstrapping}>
                 <Sparkles size={17} aria-hidden="true" />
-                {bootstrapping ? 'Creating Gym…' : 'Create Test Gym & 12 Members'}
+                {bootstrapping ? 'Creating Workspace…' : 'Initialize Workspace'}
               </button>
             </form>
           </section>
         ) : (
           <>
-            <BiometricVaultBar />
-
             {activeGym && (
-              <section className="metrics-grid" aria-label="Gym Biometric Summary">
+              <section className="metrics-grid" aria-label="Attendance & Biometric Overview">
                 <div className="metric-card">
-                  <span className="metric-label">Active Gym</span>
+                  <div className="metric-card-top">
+                    <span className="metric-label">Workspace</span>
+                    <span className="metric-icon-badge">
+                      <Building2 size={16} aria-hidden="true" />
+                    </span>
+                  </div>
                   <strong className="metric-value">{activeGym.name}</strong>
-                  <span className="metric-sub">{members.length} total members</span>
+                  <span className="metric-sub">{members.length} registered members</span>
                 </div>
+
                 <div className="metric-card">
-                  <span className="metric-label">Milestone 1 Enrollment</span>
+                  <div className="metric-card-top">
+                    <span className="metric-label">Biometric Coverage</span>
+                    <span className="metric-icon-badge metric-icon-emerald">
+                      <ShieldCheck size={16} aria-hidden="true" />
+                    </span>
+                  </div>
                   <strong className="metric-value">
-                    {enrolledCount} <span className="metric-unit">/ 10 target</span>
+                    {enrolledCount}
+                    <span className="metric-unit"> / {members.length} enrolled</span>
                   </strong>
-                  <span className="metric-sub">
-                    {enrolledCount >= 10
-                      ? 'Milestone 1 target reached!'
-                      : `Enroll ${Math.max(0, 10 - enrolledCount)} more face(s)`}
-                  </span>
+                  <div className="metric-progress-row">
+                    <div className="metric-progress-track" aria-hidden="true">
+                      <div
+                        className="metric-progress-fill"
+                        style={{ width: `${enrollmentPct}%` }}
+                      />
+                    </div>
+                    <span className="metric-sub">{enrollmentPct}% ready</span>
+                  </div>
                 </div>
+
                 <div className="metric-card">
-                  <span className="metric-label">Today’s Check-Ins</span>
-                  <strong className="metric-value">
-                    {
-                      recentAttendance.filter(
-                        (a) => a.date === new Date().toISOString().slice(0, 10)
-                      ).length
-                    }
-                  </strong>
+                  <div className="metric-card-top">
+                    <span className="metric-label">Today’s Check-Ins</span>
+                    <span className="metric-icon-badge metric-icon-sky">
+                      <Activity size={16} aria-hidden="true" />
+                    </span>
+                  </div>
+                  <strong className="metric-value">{todayCheckIns}</strong>
                   <span className="metric-sub">
+                    {currentlyInGym} currently in gym
                     {pendingOfflineCount > 0
-                      ? `${pendingOfflineCount} offline check-in(s) pending sync`
-                      : 'All check-ins synced with Supabase'}
+                      ? ` • ${pendingOfflineCount} offline pending`
+                      : ''}
                   </span>
                 </div>
               </section>
             )}
 
-            <nav className="panel-tabs" aria-label="Admin sections">
+            <nav className="panel-tabs" aria-label="Workspace sections">
               <button
                 type="button"
                 className={activeTab === 'members' ? 'panel-tab active' : 'panel-tab'}
@@ -457,16 +516,18 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                 onClick={() => setActiveTab('attendance')}
               >
                 <CheckCircle2 size={17} aria-hidden="true" />
-                Attendance Logs ({recentAttendance.length})
+                Attendance Logs ({todayCheckIns})
               </button>
-              <button
-                type="button"
-                className={activeTab === 'settings' ? 'panel-tab active' : 'panel-tab'}
-                onClick={() => setActiveTab('settings')}
-              >
-                <Settings size={17} aria-hidden="true" />
-                Kiosk &amp; Liveness Settings
-              </button>
+              {activeTab === 'settings' && (
+                <button
+                  type="button"
+                  className="panel-tab active"
+                  onClick={() => setActiveTab('settings')}
+                >
+                  <Settings size={17} aria-hidden="true" />
+                  Kiosk &amp; Security Settings
+                </button>
+              )}
             </nav>
 
             {activeTab === 'members' && (
@@ -565,7 +626,6 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                       {filteredMembers.map((m) => {
                         const fullName = `${m.first_name} ${m.last_name ?? ''}`.trim();
                         const tpl = templateRowsByMemberId.get(m.id);
-                        const consent = consentsByMemberId.get(m.id);
                         const initials = `${m.first_name[0] ?? ''}${m.last_name?.[0] ?? ''}`.toUpperCase();
 
                         return (
@@ -593,22 +653,9 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                             </th>
                             <td>
                               <div className="status-cell">
-                                <select
-                                  aria-label={`Change membership status for ${fullName}`}
-                                  className={`status-select status-${m.status}`}
-                                  value={m.status}
-                                  onChange={(e) =>
-                                    void handleQuickStatusChange(
-                                      m,
-                                      e.target.value as MemberStatus
-                                    )
-                                  }
-                                >
-                                  <option value="active">Active</option>
-                                  <option value="trial">Trial</option>
-                                  <option value="expired">Expired</option>
-                                  <option value="frozen">Frozen</option>
-                                </select>
+                                <span className={`status-pill status-${m.status}`}>
+                                  {m.status}
+                                </span>
                                 {m.plan_expires_on && (
                                   <span className="expiry-meta">Exp: {m.plan_expires_on}</span>
                                 )}
@@ -618,10 +665,8 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                               {tpl ? (
                                 <span className="bio-badge bio-enrolled">
                                   <ShieldCheck size={14} aria-hidden="true" />
-                                  AES-256 Enrolled ({tpl.sample_count} poses)
+                                  Enrolled ({tpl.sample_count} poses)
                                 </span>
-                              ) : consent?.alternative_pin_hash ? (
-                                <span className="bio-badge bio-pin">PIN Fallback Only</span>
                               ) : (
                                 <span className="bio-badge bio-none">Not Enrolled</span>
                               )}
@@ -643,7 +688,6 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                                   className={
                                     tpl ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'
                                   }
-                                  disabled={!biometricKeyUnlocked}
                                   onClick={() => setEnrollingMember(m)}
                                 >
                                   <Camera size={14} aria-hidden="true" />
@@ -677,11 +721,38 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                   <div>
                     <h2>Verified Attendance Logs</h2>
                     <p className="muted-copy">
-                      Writes directly to <code>public.attendance_logs</code> and updates{' '}
-                      <code>public.members.last_visit</code>.
+                      Real-time biometric and PIN check-in records synced across your devices.
                     </p>
                   </div>
                   <div className="toolbar-actions">
+                    <label className="visually-hidden" htmlFor="attendance-date-filter">
+                      Filter attendance logs by date
+                    </label>
+                    <input
+                      id="attendance-date-filter"
+                      type="date"
+                      className="filter-select"
+                      value={attendanceDateFilter}
+                      onChange={(e) => setAttendanceDateFilter(e.target.value)}
+                    />
+                    {attendanceDateFilter !== todayIso && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setAttendanceDateFilter(todayIso)}
+                      >
+                        Today
+                      </button>
+                    )}
+                    {attendanceDateFilter !== '' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setAttendanceDateFilter('')}
+                      >
+                        All Dates
+                      </button>
+                    )}
                     {pendingOfflineCount > 0 && (
                       <button
                         type="button"
@@ -714,54 +785,89 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                     className="responsive-data-table"
                     style={
                       {
-                        '--label-2': '"Date & Time"',
-                        '--label-3': '"Method"',
-                        '--label-4': '"AI Confidence & Liveness"',
+                        '--label-2': '"Date"',
+                        '--label-3': '"Check-In / Out"',
+                        '--label-4': '"Status"',
+                        '--label-5': '"Method"',
+                        '--label-6': '"Confidence"',
                       } as React.CSSProperties
                     }
                   >
                     <caption id={attendanceCaptionId} className="visually-hidden">
-                      Recent gym member attendance check-in records
+                      Recent gym member attendance check-in and check-out records
                     </caption>
                     <thead>
                       <tr>
                         <th scope="col">Member</th>
-                        <th scope="col">Date &amp; Check-In</th>
+                        <th scope="col">Date</th>
+                        <th scope="col">Check-In / Out</th>
+                        <th scope="col">Status</th>
                         <th scope="col">Method</th>
-                        <th scope="col">AI Confidence &amp; Liveness</th>
+                        <th scope="col">Confidence &amp; Liveness</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {recentAttendance.length === 0 ? (
+                      {filteredAttendance.length === 0 ? (
                         <tr>
-                          <th scope="row">No check-ins recorded yet</th>
-                          <td>Launch Kiosk Scanner to test live check-ins</td>
+                          <th scope="row">
+                            {attendanceDateFilter
+                              ? `No check-ins on ${attendanceDateFilter}`
+                              : 'No check-ins recorded yet'}
+                          </th>
+                          <td>
+                            {attendanceDateFilter
+                              ? 'Try another date or click All Dates'
+                              : 'Launch Kiosk Scanner to test live check-ins'}
+                          </td>
+                          <td>—</td>
+                          <td>—</td>
                           <td>—</td>
                           <td>—</td>
                         </tr>
                       ) : (
-                        recentAttendance.map((log) => (
-                          <tr key={log.id}>
-                            <th scope="row">{log.person_name ?? log.person_id}</th>
-                            <td>
-                              {log.date} at <strong>{log.check_in}</strong>
-                            </td>
-                            <td>
-                              <span className="bio-badge bio-enrolled">
-                                {log.verification_method === 'member_pin'
-                                  ? 'Member ID / PIN'
-                                  : log.verification_method === 'manual'
-                                    ? 'Manual'
-                                    : 'On-Device Face AI'}
-                              </span>
-                            </td>
-                            <td>
-                              {log.confidence_score
-                                ? `Match ${(Number(log.confidence_score) * 100).toFixed(1)}% • Liveness ${(Number(log.liveness_score ?? 0.9) * 100).toFixed(0)}%`
-                                : 'PIN Verified'}
-                            </td>
-                          </tr>
-                        ))
+                        filteredAttendance.map((log) => {
+                          const isCheckedOut = Boolean(log.check_out) || log.status === 'checked_out';
+                          return (
+                            <tr key={log.id}>
+                              <th scope="row">{log.person_name ?? log.person_id}</th>
+                              <td>{log.date}</td>
+                              <td>
+                                <strong>{log.check_in}</strong>
+                                {log.check_out ? (
+                                  <>
+                                    {' '}
+                                    &rarr; <strong>{log.check_out}</strong>
+                                  </>
+                                ) : (
+                                  <span className="muted-copy"> (no out yet)</span>
+                                )}
+                              </td>
+                              <td>
+                                <span
+                                  className={`bio-badge ${isCheckedOut ? 'bio-none' : 'bio-enrolled'}`}
+                                >
+                                  {isCheckedOut ? 'Checked Out' : 'Checked In'}
+                                </span>
+                              </td>
+                              <td>
+                                <span className="bio-badge bio-enrolled">
+                                  {log.verification_method === 'member_pin'
+                                    ? 'Member ID / PIN'
+                                    : log.verification_method === 'manual'
+                                      ? 'Manual'
+                                      : 'On-Device Face AI'}
+                                </span>
+                              </td>
+                              <td>
+                                {log.confidence_score != null
+                                  ? `Match ${(Number(log.confidence_score) * 100).toFixed(1)}% • Liveness ${(Number(log.liveness_score ?? 0.9) * 100).toFixed(0)}%`
+                                  : log.verification_method === 'member_pin'
+                                    ? 'PIN Verified'
+                                    : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
@@ -878,28 +984,162 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                     </label>
                   </div>
 
-                  <div className="field">
-                    <label htmlFor="kiosk-exit-pin">
-                      {kioskSettings?.kiosk_exit_pin_hash
-                        ? 'Update Kiosk Exit Admin PIN (4–8 digits, leave blank to keep current)'
-                        : 'Set Kiosk Exit Admin PIN (4–8 digits to lock Kiosk screen)'}
-                    </label>
-                    <input
-                      id="kiosk-exit-pin"
-                      name="kiosk_exit_pin"
-                      type="text"
-                      inputMode="numeric"
-                      pattern="\d{4,8}"
-                      maxLength={8}
-                      value={exitPinInput}
-                      onChange={(e) => setExitPinInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="e.g. 2580"
-                      autoComplete="off"
-                    />
-                    <span className="field-hint">
-                      Required to exit Full-Screen Kiosk Mode back to this Admin Console on the
-                      mounted Android phone.
-                    </span>
+                  <div className="kiosk-pin-card">
+                    <div className="kiosk-pin-header">
+                      <div className="kiosk-pin-title-group">
+                        <div className="kiosk-pin-icon-wrap" aria-hidden="true">
+                          <KeyRound size={17} />
+                        </div>
+                        <div>
+                          <div className="kiosk-pin-title">Kiosk Exit Admin PIN</div>
+                          <span className="field-hint">
+                            Required to exit Full-Screen Kiosk Mode back to this Admin Console on
+                            the mounted Android phone.
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={
+                          kioskSettings?.kiosk_exit_pin
+                            ? 'status-pill status-active'
+                            : 'status-pill kiosk-pin-unset-pill'
+                        }
+                      >
+                        {kioskSettings?.kiosk_exit_pin ? 'Protected' : 'Not Set'}
+                      </span>
+                    </div>
+
+                    <div className="kiosk-pin-display-row">
+                      <div className="kiosk-pin-value-box" aria-live="polite">
+                        <span className="kiosk-pin-sublabel">Current Passcode</span>
+                        {kioskSettings?.kiosk_exit_pin ? (
+                          <span
+                            className="kiosk-pin-code"
+                            data-visible={showCurrentPin ? 'true' : 'false'}
+                          >
+                            {showCurrentPin
+                              ? kioskSettings.kiosk_exit_pin
+                              : '•'.repeat(kioskSettings.kiosk_exit_pin.length)}
+                          </span>
+                        ) : (
+                          <span className="kiosk-pin-empty">No Exit PIN set yet</span>
+                        )}
+                      </div>
+
+                      <div className="kiosk-pin-actions">
+                        {kioskSettings?.kiosk_exit_pin && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            aria-pressed={showCurrentPin}
+                            aria-label={
+                              showCurrentPin
+                                ? 'Hide Kiosk Exit Admin PIN'
+                                : 'Show Kiosk Exit Admin PIN'
+                            }
+                            onClick={() => setShowCurrentPin((prev) => !prev)}
+                          >
+                            {showCurrentPin ? (
+                              <EyeOff size={15} aria-hidden="true" />
+                            ) : (
+                              <Eye size={15} aria-hidden="true" />
+                            )}
+                            <span>{showCurrentPin ? 'Hide' : 'Show'}</span>
+                          </button>
+                        )}
+
+                        {!isEditingPin && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              setIsEditingPin(true);
+                              setPinError(null);
+                              setExitPinInput('');
+                              setShowNewPin(false);
+                            }}
+                          >
+                            {kioskSettings?.kiosk_exit_pin ? 'Update PIN' : 'Set PIN'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditingPin && (
+                      <div className="kiosk-pin-editor">
+                        <label htmlFor="kiosk-exit-pin" className="kiosk-pin-editor-label">
+                          {kioskSettings?.kiosk_exit_pin
+                            ? 'New Kiosk Exit Admin PIN (4–8 digits)'
+                            : 'Set Kiosk Exit Admin PIN (4–8 digits)'}
+                        </label>
+                        <div className="kiosk-pin-editor-row">
+                          <div className="pin-input-wrap">
+                            <input
+                              id="kiosk-exit-pin"
+                              name="kiosk_exit_pin"
+                              type={showNewPin ? 'text' : 'password'}
+                              inputMode="numeric"
+                              pattern="\d{4,8}"
+                              maxLength={8}
+                              value={exitPinInput}
+                              onChange={(e) => {
+                                setExitPinInput(e.target.value.replace(/\D/g, ''));
+                                if (pinError) setPinError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleUpdateExitPin();
+                                }
+                              }}
+                              placeholder="e.g. 2580"
+                              autoComplete="off"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              className="pin-input-eye-btn"
+                              aria-pressed={showNewPin}
+                              aria-label={showNewPin ? 'Hide new PIN' : 'Show new PIN'}
+                              onClick={() => setShowNewPin((prev) => !prev)}
+                            >
+                              {showNewPin ? (
+                                <EyeOff size={16} aria-hidden="true" />
+                              ) : (
+                                <Eye size={16} aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={updatingPin || exitPinInput.trim().length < 4}
+                            onClick={() => void handleUpdateExitPin()}
+                          >
+                            {updatingPin ? 'Updating…' : 'Update PIN'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={updatingPin}
+                            onClick={() => {
+                              setIsEditingPin(false);
+                              setExitPinInput('');
+                              setShowNewPin(false);
+                              setPinError(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        {pinError && (
+                          <span className="kiosk-pin-error" role="alert">
+                            {pinError}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <button type="submit" className="btn btn-primary" disabled={savingSettings}>
@@ -932,7 +1172,7 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
               ? `${deletingMember.first_name} ${deletingMember.last_name ?? ''}`.trim()
               : ''}
           </strong>{' '}
-          from Supabase and local device storage, and mark biometric consent as revoked.
+          from Supabase and local device storage.
         </p>
         <form method="dialog" className="dialog-footer">
           <button

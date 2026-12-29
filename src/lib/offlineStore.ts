@@ -3,7 +3,6 @@ import type {
   AttendanceRpcResult,
   FaceKioskSettings,
   Member,
-  MemberBiometricConsent,
   MemberFaceTemplateRow,
   OfflineAttendanceQueueItem,
 } from '../types/database';
@@ -20,11 +19,6 @@ interface SetMeFitOfflineDB extends DBSchema {
     value: MemberFaceTemplateRow;
     indexes: { 'by-gym': string };
   };
-  consents_cache: {
-    key: string; // `${gymId}:${member_id}`
-    value: MemberBiometricConsent;
-    indexes: { 'by-gym': string };
-  };
   kiosk_settings_cache: {
     key: string; // gymId
     value: FaceKioskSettings;
@@ -38,6 +32,8 @@ interface SetMeFitOfflineDB extends DBSchema {
       eventDate: string;
       occurredAt: string;
       checkInDisplay: string;
+      checkedOutAt?: string;
+      checkOutDisplay?: string;
     };
     indexes: { 'by-gym': string };
   };
@@ -52,26 +48,32 @@ let dbPromise: Promise<IDBPDatabase<SetMeFitOfflineDB>> | null = null;
 
 function getDb(): Promise<IDBPDatabase<SetMeFitOfflineDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<SetMeFitOfflineDB>('setmefit_face_secure_cache_v1', 1, {
+    dbPromise = openDB<SetMeFitOfflineDB>('setmefit_face_secure_cache_v1', 2, {
       upgrade(db) {
-        const mStore = db.createObjectStore('members_cache');
-        mStore.createIndex('by-gym', 'gym_id');
-
-        const tStore = db.createObjectStore('encrypted_templates_cache');
-        tStore.createIndex('by-gym', 'gym_id');
-
-        const cStore = db.createObjectStore('consents_cache');
-        cStore.createIndex('by-gym', 'gym_id');
-
-        db.createObjectStore('kiosk_settings_cache', { keyPath: 'gym_id' });
-
-        const ledgerStore = db.createObjectStore('local_checkin_ledger', { keyPath: 'key' });
-        ledgerStore.createIndex('by-gym', 'gymId');
-
-        const outboxStore = db.createObjectStore('attendance_outbox', {
-          keyPath: 'clientEventId',
-        });
-        outboxStore.createIndex('by-gym', 'gymId');
+        if (!db.objectStoreNames.contains('members_cache')) {
+          const mStore = db.createObjectStore('members_cache');
+          mStore.createIndex('by-gym', 'gym_id');
+        }
+        if (!db.objectStoreNames.contains('encrypted_templates_cache')) {
+          const tStore = db.createObjectStore('encrypted_templates_cache');
+          tStore.createIndex('by-gym', 'gym_id');
+        }
+        if (db.objectStoreNames.contains('consents_cache' as never)) {
+          db.deleteObjectStore('consents_cache' as never);
+        }
+        if (!db.objectStoreNames.contains('kiosk_settings_cache')) {
+          db.createObjectStore('kiosk_settings_cache', { keyPath: 'gym_id' });
+        }
+        if (!db.objectStoreNames.contains('local_checkin_ledger')) {
+          const ledgerStore = db.createObjectStore('local_checkin_ledger', { keyPath: 'key' });
+          ledgerStore.createIndex('by-gym', 'gymId');
+        }
+        if (!db.objectStoreNames.contains('attendance_outbox')) {
+          const outboxStore = db.createObjectStore('attendance_outbox', {
+            keyPath: 'clientEventId',
+          });
+          outboxStore.createIndex('by-gym', 'gymId');
+        }
       },
     });
   }
@@ -92,16 +94,15 @@ export async function cacheGymSnapshotOffline(params: {
   gymId: string;
   members: Member[];
   encryptedTemplates: MemberFaceTemplateRow[];
-  consents: MemberBiometricConsent[];
   settings: FaceKioskSettings | null;
 }): Promise<void> {
   const db = await getDb();
   const tx = db.transaction(
-    ['members_cache', 'encrypted_templates_cache', 'consents_cache', 'kiosk_settings_cache'],
+    ['members_cache', 'encrypted_templates_cache', 'kiosk_settings_cache'],
     'readwrite'
   );
 
-  // Clear previous snapshot for this gym so deleted templates or revoked consents are immediately purged locally
+  // Clear previous snapshot for this gym so deleted templates are immediately purged locally
   const oldMemberKeys = await tx.objectStore('members_cache').index('by-gym').getAllKeys(params.gymId);
   for (const k of oldMemberKeys) await tx.objectStore('members_cache').delete(k);
 
@@ -111,20 +112,11 @@ export async function cacheGymSnapshotOffline(params: {
     .getAllKeys(params.gymId);
   for (const k of oldTplKeys) await tx.objectStore('encrypted_templates_cache').delete(k);
 
-  const oldConsentKeys = await tx
-    .objectStore('consents_cache')
-    .index('by-gym')
-    .getAllKeys(params.gymId);
-  for (const k of oldConsentKeys) await tx.objectStore('consents_cache').delete(k);
-
   for (const m of params.members) {
     await tx.objectStore('members_cache').put(m, `${params.gymId}:${m.id}`);
   }
   for (const t of params.encryptedTemplates) {
     await tx.objectStore('encrypted_templates_cache').put(t, `${params.gymId}:${t.member_id}`);
-  }
-  for (const c of params.consents) {
-    await tx.objectStore('consents_cache').put(c, `${params.gymId}:${c.member_id}`);
   }
   if (params.settings) {
     await tx.objectStore('kiosk_settings_cache').put(params.settings);
@@ -136,23 +128,22 @@ export async function cacheGymSnapshotOffline(params: {
 export async function loadCachedGymSnapshot(gymId: string): Promise<{
   members: Member[];
   encryptedTemplates: MemberFaceTemplateRow[];
-  consents: MemberBiometricConsent[];
   settings: FaceKioskSettings | null;
 }> {
   const db = await getDb();
-  const [members, encryptedTemplates, consents, settings] = await Promise.all([
+  const [members, encryptedTemplates, settings] = await Promise.all([
     db.getAllFromIndex('members_cache', 'by-gym', gymId),
     db.getAllFromIndex('encrypted_templates_cache', 'by-gym', gymId),
-    db.getAllFromIndex('consents_cache', 'by-gym', gymId),
     db.get('kiosk_settings_cache', gymId),
   ]);
   return {
     members,
     encryptedTemplates,
-    consents,
     settings: settings ?? null,
   };
 }
+
+export const MIN_CHECKOUT_MINUTES = 5;
 
 export async function checkLocalDuplicateLedger(params: {
   gymId: string;
@@ -161,23 +152,53 @@ export async function checkLocalDuplicateLedger(params: {
   cooldownMinutes: number;
   preventSameDay: boolean;
   nowMs?: number;
-}): Promise<{ duplicate: boolean; existingCheckIn?: string }> {
+}): Promise<{
+  duplicate: boolean;
+  eligibleForCheckout?: boolean;
+  existingCheckIn?: string;
+  existingCheckOut?: string;
+}> {
   const db = await getDb();
   const key = `${params.gymId}:${params.memberId}:${params.eventDate}`;
   const entry = await db.get('local_checkin_ledger', key);
   if (!entry) return { duplicate: false };
 
-  if (params.preventSameDay) {
-    return { duplicate: true, existingCheckIn: entry.checkInDisplay };
-  }
-
   const now = params.nowMs ?? Date.now();
-  const elapsedMin = (now - new Date(entry.occurredAt).getTime()) / 60_000;
-  if (elapsedMin < params.cooldownMinutes) {
-    return { duplicate: true, existingCheckIn: entry.checkInDisplay };
+
+  // Already checked out today
+  if (entry.checkedOutAt) {
+    if (params.preventSameDay) {
+      return {
+        duplicate: true,
+        existingCheckIn: entry.checkInDisplay,
+        existingCheckOut: entry.checkOutDisplay,
+      };
+    }
+    const elapsedSinceOut = (now - new Date(entry.checkedOutAt).getTime()) / 60_000;
+    if (elapsedSinceOut < params.cooldownMinutes) {
+      return {
+        duplicate: true,
+        existingCheckIn: entry.checkInDisplay,
+        existingCheckOut: entry.checkOutDisplay,
+      };
+    }
+    return { duplicate: false };
   }
 
-  return { duplicate: false };
+  // Currently checked in (no check-out yet)
+  const elapsedMin = (now - new Date(entry.occurredAt).getTime()) / 60_000;
+  if (elapsedMin >= MIN_CHECKOUT_MINUTES) {
+    return {
+      duplicate: false,
+      eligibleForCheckout: true,
+      existingCheckIn: entry.checkInDisplay,
+    };
+  }
+
+  return {
+    duplicate: true,
+    existingCheckIn: entry.checkInDisplay,
+  };
 }
 
 export async function recordLocalLedgerCheckIn(params: {
@@ -186,6 +207,8 @@ export async function recordLocalLedgerCheckIn(params: {
   eventDate: string;
   occurredAt: string;
   checkInDisplay: string;
+  checkedOutAt?: string;
+  checkOutDisplay?: string;
 }): Promise<void> {
   const db = await getDb();
   await db.put('local_checkin_ledger', {
@@ -236,8 +259,9 @@ export async function validateAndRecordAttendance(params: {
   livenessScore: number | null;
   isOnline: boolean;
 }): Promise<{
-  outcome: 'checked_in' | 'queued_offline' | 'duplicate' | 'expired' | 'frozen' | 'error';
+  outcome: 'checked_in' | 'checked_out' | 'queued_offline' | 'duplicate' | 'expired' | 'frozen' | 'error';
   checkInTime?: string;
+  checkOutTime?: string;
   existingCheckIn?: string;
   effectiveStatus: string;
   message: string;
@@ -282,12 +306,14 @@ export async function validateAndRecordAttendance(params: {
     preventSameDay,
   });
 
-  if (localDup.duplicate) {
+  if (localDup.duplicate && !params.isOnline) {
     return {
       outcome: 'duplicate',
       existingCheckIn: localDup.existingCheckIn,
       effectiveStatus,
-      message: `Already checked in today${localDup.existingCheckIn ? ` at ${localDup.existingCheckIn}` : ''}. Have a great workout!`,
+      message: localDup.existingCheckOut
+        ? `Already checked out today at ${localDup.existingCheckOut}.`
+        : `Already checked in at ${localDup.existingCheckIn ?? ''}. Scan again after ${MIN_CHECKOUT_MINUTES} min to check out.`,
     };
   }
 
@@ -314,6 +340,25 @@ export async function validateAndRecordAttendance(params: {
       if (error) throw error;
 
       const rpc = data as AttendanceRpcResult;
+      if (rpc.allowed && rpc.action === 'checked_out') {
+        await recordLocalLedgerCheckIn({
+          gymId,
+          memberId: member.id,
+          eventDate,
+          occurredAt: occurredAt,
+          checkInDisplay: rpc.check_in ?? localDup.existingCheckIn ?? checkInDisplay,
+          checkedOutAt: occurredAt,
+          checkOutDisplay: rpc.check_out ?? checkInDisplay,
+        });
+        return {
+          outcome: 'checked_out',
+          checkInTime: rpc.check_in,
+          checkOutTime: rpc.check_out ?? checkInDisplay,
+          effectiveStatus: rpc.member_status ?? effectiveStatus,
+          message: `Checked out at ${rpc.check_out ?? checkInDisplay}${rpc.check_in ? ` (in at ${rpc.check_in})` : ''}`,
+        };
+      }
+
       if (rpc.allowed) {
         await recordLocalLedgerCheckIn({
           gymId,
@@ -337,12 +382,17 @@ export async function validateAndRecordAttendance(params: {
           eventDate,
           occurredAt,
           checkInDisplay: rpc.existing_check_in ?? checkInDisplay,
+          ...(rpc.existing_check_out
+            ? { checkedOutAt: occurredAt, checkOutDisplay: rpc.existing_check_out }
+            : {}),
         });
         return {
           outcome: 'duplicate',
           existingCheckIn: rpc.existing_check_in,
           effectiveStatus: rpc.member_status ?? effectiveStatus,
-          message: `Already checked in today${rpc.existing_check_in ? ` at ${rpc.existing_check_in}` : ''}.`,
+          message: rpc.existing_check_out
+            ? `Already checked out today at ${rpc.existing_check_out}.`
+            : `Already checked in at ${rpc.existing_check_in ?? ''}. Scan again after ${MIN_CHECKOUT_MINUTES} min to check out.`,
         };
       }
 

@@ -11,7 +11,6 @@ function AppShell(): React.JSX.Element {
     session,
     authLoading,
     activeGym,
-    biometricKeyUnlocked,
     autoStartKiosk,
   } = useGym();
 
@@ -21,12 +20,20 @@ function AppShell(): React.JSX.Element {
   });
   const [hasAutoLaunched, setHasAutoLaunched] = useState<boolean>(false);
 
-  // Pre-warm ML engine in background as soon as vault is unlocked so Kiosk opens instantly
+  // Pre-warm ML engine in background as soon as gym is active so Kiosk opens instantly
   useEffect(() => {
-    if (session && activeGym && biometricKeyUnlocked) {
+    if (session && activeGym) {
       void initFaceEngine().catch(() => { });
     }
-  }, [session, activeGym, biometricKeyUnlocked]);
+  }, [session, activeGym]);
+
+  // Reset kiosk mode state when user signs out
+  useEffect(() => {
+    if (!session) {
+      setMode('admin');
+      setHasAutoLaunched(false);
+    }
+  }, [session]);
 
   // Automatic Kiosk Camera Startup when dedicated Android Kiosk boot is enabled
   useEffect(() => {
@@ -34,19 +41,18 @@ function AppShell(): React.JSX.Element {
       !hasAutoLaunched &&
       autoStartKiosk &&
       session &&
-      activeGym &&
-      biometricKeyUnlocked
+      activeGym
     ) {
       setHasAutoLaunched(true);
       setMode('kiosk');
     }
-  }, [hasAutoLaunched, autoStartKiosk, session, activeGym, biometricKeyUnlocked]);
+  }, [hasAutoLaunched, autoStartKiosk, session, activeGym]);
 
   if (authLoading) {
     return (
       <main className="auth-shell">
         <div className="loading-card" role="status">
-          Initializing SetMeFit Face…
+          Initializing Zealeye…
         </div>
       </main>
     );
@@ -56,7 +62,7 @@ function AppShell(): React.JSX.Element {
     return <ConnectionAndAuthGate />;
   }
 
-  if (mode === 'kiosk' && activeGym && biometricKeyUnlocked) {
+  if (mode === 'kiosk' && activeGym) {
     return <KioskScanner onExitKiosk={() => setMode('admin')} />;
   }
 

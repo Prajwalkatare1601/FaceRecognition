@@ -1,7 +1,9 @@
 import React, { useId, useState } from 'react';
-import { Database, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { Database, Eye, EyeOff, Lock } from 'lucide-react';
 import { useGym } from '../context/GymContext';
 import { getSupabaseClient, validateSupabaseConfigInput } from '../lib/supabase';
+import { BrandLogo } from './BrandLogo';
+import { ThemeToggle } from './ThemeToggle';
 
 export function ConnectionAndAuthGate(): React.JSX.Element {
   const { connectionConfig, configureConnection, disconnectConnection } = useGym();
@@ -83,16 +85,21 @@ export function ConnectionAndAuthGate(): React.JSX.Element {
   if (!connectionConfig) {
     return (
       <main className="auth-shell">
+        <div className="auth-floating-controls">
+          <ThemeToggle />
+        </div>
         <section className="auth-card" aria-labelledby={formHeadingId}>
-          <div className="brand-badge">
-            <ShieldCheck size={22} aria-hidden="true" />
-            <span>SetMeFit Face</span>
+          <div className="auth-brand-header">
+            <div className="brand-badge">
+              <BrandLogo size={20} />
+              <span>Zealeye</span>
+            </div>
+            <span className="auth-brand-tagline">Intelligent AI-Powered Attendance</span>
           </div>
-          <h1 id={formHeadingId}>Connect Test Supabase Project</h1>
+          <h1 id={formHeadingId}>Connect Workspace Database</h1>
           <p className="muted-copy">
-            Run <code>supabase/01_standalone_test_schema.sql</code> in your new Supabase SQL Editor,
-            then enter your Project URL and Publishable / Anon key below (or set them in{' '}
-            <code>.env</code>).
+            Enter your Supabase Project URL and Publishable / Anon key to connect Zealeye to your
+            organization database.
           </p>
 
           <form onSubmit={handleSaveConnection} method="post" aria-labelledby={formHeadingId}>
@@ -164,11 +171,17 @@ export function ConnectionAndAuthGate(): React.JSX.Element {
 
   return (
     <main className="auth-shell">
+      <div className="auth-floating-controls">
+        <ThemeToggle />
+      </div>
       <section className="auth-card" aria-labelledby={formHeadingId}>
         <div className="brand-row">
-          <div className="brand-badge">
-            <ShieldCheck size={22} aria-hidden="true" />
-            <span>SetMeFit Face</span>
+          <div className="auth-brand-header">
+            <div className="brand-badge">
+              <BrandLogo size={20} />
+              <span>Zealeye</span>
+            </div>
+            <span className="auth-brand-tagline">Intelligent AI-Powered Attendance</span>
           </div>
           {connectionConfig.source === 'device' && (
             <button
@@ -182,11 +195,11 @@ export function ConnectionAndAuthGate(): React.JSX.Element {
         </div>
 
         <h1 id={formHeadingId}>
-          {authMode === 'signin' ? 'Gym Admin & Kiosk Sign In' : 'Create Test Gym Admin Account'}
+          {authMode === 'signin' ? 'Sign In to Zealeye' : 'Create Admin Account'}
         </h1>
         <p className="muted-copy">
-          Connected to <code>{new URL(connectionConfig.url).host}</code>. Sign in as a Gym Owner or
-          authorized Receptionist to manage biometric templates or launch Kiosk mode.
+          Connected to <code>{new URL(connectionConfig.url).host}</code>. Sign in with your
+          administrator credentials to manage attendance and launch Kiosk mode.
         </p>
 
         <div className="segmented-tabs" role="tablist" aria-label="Authentication mode">
@@ -285,7 +298,7 @@ export function ConnectionAndAuthGate(): React.JSX.Element {
             {authBusy
               ? 'Authenticating…'
               : authMode === 'signin'
-                ? 'Sign In to Gym Console'
+                ? 'Sign In to Console'
                 : 'Create Admin Account'}
           </button>
         </form>

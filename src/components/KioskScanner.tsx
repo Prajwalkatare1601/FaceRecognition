@@ -16,13 +16,13 @@ import {
   Wifi,
 } from 'lucide-react';
 import type { Member } from '../types/database';
+import { GymLogo } from './BrandLogo';
 import { useGym } from '../context/GymContext';
 import {
   requestScreenWakeLock,
   startFrontCameraStream,
   stopCameraStream,
 } from '../lib/camera';
-import { hashPinCode } from '../lib/crypto';
 import {
   initFaceEngine,
   matchEmbeddingAgainstGallery,
@@ -37,7 +37,7 @@ interface KioskScannerProps {
 }
 
 interface RecognitionBannerState {
-  kind: 'checked_in' | 'queued_offline' | 'duplicate' | 'expired' | 'frozen' | 'unrecognized';
+  kind: 'checked_in' | 'checked_out' | 'queued_offline' | 'duplicate' | 'expired' | 'frozen' | 'unrecognized';
   member: Member | null;
   title: string;
   subtitle: string;
@@ -50,8 +50,8 @@ interface RecognitionBannerState {
 export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Element {
   const {
     activeGym,
+    gymLogoUrl,
     members,
-    consentsByMemberId,
     decryptedGallery,
     kioskSettings,
     isOnline,
@@ -400,7 +400,19 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
                         isOnline,
                       });
 
-                      if (
+                      if (attendanceRes.outcome === 'checked_out') {
+                        playKioskFeedbackSound('success');
+                        setBanner({
+                          kind: 'checked_out',
+                          member: matchedMember,
+                          title: `Goodbye, ${matchedMember.first_name}!`,
+                          subtitle: attendanceRes.message,
+                          checkInTime: attendanceRes.checkOutTime,
+                          similarity: match.similarity,
+                          livenessScore: live.score,
+                          expiresAtMs: Date.now() + 4200,
+                        });
+                      } else if (
                         attendanceRes.outcome === 'checked_in' ||
                         attendanceRes.outcome === 'queued_offline'
                       ) {
@@ -530,18 +542,10 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
     setAltError(null);
 
     try {
-      const consent = consentsByMemberId.get(foundMember.id);
       let verified = false;
 
-      if (consent?.alternative_pin_hash) {
-        const candidateHash = await hashPinCode(secret, `${activeGym.id}:${foundMember.id}`);
-        if (candidateHash === consent.alternative_pin_hash) {
-          verified = true;
-        }
-      }
-
-      // Secondary fallback: last 4 digits of registered phone number when no custom PIN was set
-      if (!verified && !consent?.alternative_pin_hash && foundMember.phone) {
+      // Fallback verification: last 4 digits of registered phone number
+      if (foundMember.phone) {
         const digitsOnly = foundMember.phone.replace(/\D/g, '');
         if (digitsOnly.length >= 4 && secret === digitsOnly.slice(-4)) {
           verified = true;
@@ -549,11 +553,7 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
       }
 
       if (!verified) {
-        setAltError(
-          consent?.alternative_pin_hash
-            ? 'Incorrect Check-In PIN.'
-            : 'Incorrect verification code (use last 4 digits of your registered phone number).'
-        );
+        setAltError('Incorrect verification code (use last 4 digits of your registered phone number).');
         return;
       }
 
@@ -571,7 +571,17 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
       setAltMemberNumber('');
       setAltSecret('');
 
-      if (res.outcome === 'checked_in' || res.outcome === 'queued_offline') {
+      if (res.outcome === 'checked_out') {
+        playKioskFeedbackSound('success');
+        setBanner({
+          kind: 'checked_out',
+          member: foundMember,
+          title: `Goodbye, ${foundMember.first_name}!`,
+          subtitle: res.message,
+          checkInTime: res.checkOutTime,
+          expiresAtMs: Date.now() + 4500,
+        });
+      } else if (res.outcome === 'checked_in' || res.outcome === 'queued_offline') {
         playKioskFeedbackSound('success');
         setBanner({
           kind: res.outcome,
@@ -613,9 +623,8 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
       return;
     }
 
-    if (kioskSettings?.kiosk_exit_pin_hash) {
-      const candidate = await hashPinCode(exitPin.trim(), `kiosk-exit:${activeGym.id}`);
-      if (candidate !== kioskSettings.kiosk_exit_pin_hash) {
+    if (kioskSettings?.kiosk_exit_pin) {
+      if (exitPin.trim() !== kioskSettings.kiosk_exit_pin) {
         setExitError('Incorrect Admin Exit PIN.');
         return;
       }
@@ -643,10 +652,12 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
       {/* Top Safe-Area Kiosk Header */}
       <header className="kiosk-topbar">
         <div className="kiosk-gym-chip">
-          <ScanFace size={20} className="icon-emerald" aria-hidden="true" />
+          <div className={`kiosk-gym-logo${gymLogoUrl ? ' has-custom-logo' : ''}`}>
+            <GymLogo logoUrl={gymLogoUrl} gymName={activeGym?.name} size={24} className="icon-emerald" />
+          </div>
           <div>
-            <strong>{activeGym?.name ?? 'SetMeFit Gym'}</strong>
-            <span>{clockText} &bull; Hands-Free AI Check-In</span>
+            <strong>{activeGym?.name ?? 'Zealeye'}</strong>
+            <span>{clockText} &bull; Zealeye AI Attendance</span>
           </div>
         </div>
 
@@ -772,7 +783,7 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
           </div>
 
           <div className="result-icon" aria-hidden="true">
-            {banner.kind === 'checked_in' || banner.kind === 'queued_offline' ? (
+            {banner.kind === 'checked_in' || banner.kind === 'checked_out' || banner.kind === 'queued_offline' ? (
               <CheckCircle2 size={38} />
             ) : banner.kind === 'duplicate' ? (
               <ShieldCheck size={36} />
@@ -805,7 +816,7 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
         </button>
       </footer>
 
-      {/* Alternative Attendance Check-In Dialog (Consent Opt-Out / Fallback) */}
+      {/* Alternative Attendance Check-In Dialog (Fallback) */}
       <dialog ref={altCheckInDialogRef} className="app-dialog" aria-labelledby={altTitleId}>
         <h1 id={altTitleId}>Check In with Member ID</h1>
         <p className="muted-copy">
@@ -876,7 +887,7 @@ export function KioskScanner({ onExitKiosk }: KioskScannerProps): React.JSX.Elem
       <dialog ref={exitDialogRef} className="app-dialog" aria-labelledby={exitTitleId}>
         <h1 id={exitTitleId}>Exit Full-Screen Kiosk Mode</h1>
         <form onSubmit={handleVerifyExitPin} className="dialog-body">
-          {kioskSettings?.kiosk_exit_pin_hash ? (
+          {kioskSettings?.kiosk_exit_pin ? (
             <div className="field">
               <label htmlFor="exit-pin-input">
                 Enter Kiosk Admin Exit PIN <span aria-hidden="true">*</span>

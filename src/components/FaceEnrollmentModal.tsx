@@ -2,12 +2,9 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  Camera,
   CheckCircle2,
   FlipHorizontal2,
-  KeyRound,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   UserCheck,
   X,
@@ -15,7 +12,7 @@ import {
 import type { Member } from '../types/database';
 import { useGym } from '../context/GymContext';
 import { getSupabaseClient } from '../lib/supabase';
-import { encryptBiometricTemplate, hashPinCode } from '../lib/crypto';
+import { computeNormalizedCentroid, l2Normalize } from '../lib/crypto';
 import {
   capturePortraitBlob,
   startFrontCameraStream,
@@ -105,9 +102,6 @@ export function FaceEnrollmentModal({
   const {
     activeGym,
     user,
-    biometricPassphrase,
-    biometricKeyUnlocked,
-    consentsByMemberId,
   } = useGym();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -117,19 +111,7 @@ export function FaceEnrollmentModal({
   const centerYawBaselineRef = useRef<number>(0);
   const transitionCooldownUntilRef = useRef<number>(0);
 
-  const existingConsent = member ? consentsByMemberId.get(member.id) : undefined;
-
-  const [step, setStep] = useState<'consent' | 'capture'>('consent');
-  const [consentChecked, setConsentChecked] = useState<boolean>(
-    Boolean(existingConsent?.consent_granted)
-  );
-  const [consentMethod, setConsentMethod] = useState<'in_person_admin' | 'member_signed'>(
-    existingConsent?.consent_method === 'member_signed' ? 'member_signed' : 'in_person_admin'
-  );
-  const [consentNote, setConsentNote] = useState<string>(
-    existingConsent?.consented_by_note ?? ''
-  );
-  const [altPin, setAltPin] = useState<string>('');
+  const [step, setStep] = useState<'capture'>('capture');
   const [updateAvatarPhoto, setUpdateAvatarPhoto] = useState<boolean>(!member?.avatar_url);
 
   const [mirrorPreview, setMirrorPreview] = useState<boolean>(true);
@@ -146,16 +128,12 @@ export function FaceEnrollmentModal({
   const [portraitBlob, setPortraitBlob] = useState<Blob | null>(null);
   const [manualCaptureRequested, setManualCaptureRequested] = useState<boolean>(false);
   const manualCaptureRef = useRef<boolean>(false);
+  const smoothedYawRef = useRef<number | null>(null);
 
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const titleId = useId();
-  const consentCheckId = useId();
-  const methodAdminId = useId();
-  const methodSignedId = useId();
-  const noteId = useId();
-  const pinId = useId();
   const avatarCheckId = useId();
 
   useEffect(() => {
@@ -167,13 +145,7 @@ export function FaceEnrollmentModal({
     const dialog = dialogRef.current;
     if (!dialog || !member) return;
 
-    setStep('consent');
-    setConsentChecked(Boolean(existingConsent?.consent_granted));
-    setConsentMethod(
-      existingConsent?.consent_method === 'member_signed' ? 'member_signed' : 'in_person_admin'
-    );
-    setConsentNote(existingConsent?.consented_by_note ?? '');
-    setAltPin('');
+    setStep('capture');
     setUpdateAvatarPhoto(!member.avatar_url);
     setCapturedEmbeddings([]);
     setCapturedThumbnails([]);
@@ -183,6 +155,7 @@ export function FaceEnrollmentModal({
     setLiveYawDelta(0);
     setInTargetZone(false);
     centerYawBaselineRef.current = 0;
+    smoothedYawRef.current = null;
     transitionCooldownUntilRef.current = 0;
     livenessRef.current.reset();
 
@@ -202,7 +175,7 @@ export function FaceEnrollmentModal({
       stopCameraStream(streamRef.current);
       streamRef.current = null;
     };
-  }, [member, existingConsent, onClose]);
+  }, [member, onClose]);
 
   const startCaptureCamera = useCallback(async () => {
     setCameraError(null);
@@ -244,21 +217,23 @@ export function FaceEnrollmentModal({
     let rafId = 0;
     let lastInferenceAt = 0;
     let poseHoldFrames = 0;
-    let smoothedYaw: number | null = null;
 
     const currentPoseIndex = capturedEmbeddings.length;
     const targetPose = ENROLLMENT_POSES[currentPoseIndex];
-    const REQUIRED_HOLD_FRAMES = 3;
+    const REQUIRED_HOLD_FRAMES = 2;
 
     const tick = async () => {
       if (!active) return;
       const video = videoRef.current;
       const now = performance.now();
 
-      if (video && video.readyState >= 2 && now - lastInferenceAt >= 120) {
+      if (video && video.readyState >= 2 && now - lastInferenceAt >= 60) {
         lastInferenceAt = now;
         try {
-          const out = await processVideoFrame(video, true);
+          const isManual = manualCaptureRef.current;
+          // Fast landmark/pose tracking on every tick; only run heavy ArcFace ONNX when ready to capture
+          const needEmbedding = isManual || poseHoldFrames >= REQUIRED_HOLD_FRAMES - 1;
+          const out = await processVideoFrame(video, needEmbedding);
           if (!active) return;
 
           if (!out.faceDetected || !out.landmarks || !out.poseAndQuality) {
@@ -266,18 +241,29 @@ export function FaceEnrollmentModal({
             setInTargetZone(false);
             setLiveHint('Position member’s face inside the oval guide');
             setLiveQuality(0);
+            if (isManual) {
+              manualCaptureRef.current = false;
+              setManualCaptureRequested(false);
+              setErrorMsg('No face detected — position face inside the oval guide and try again.');
+            }
           } else if (out.multipleFaces) {
             poseHoldFrames = 0;
             setInTargetZone(false);
             setLiveHint('Multiple faces close to camera — ensure only the member is in frame');
+            if (isManual) {
+              manualCaptureRef.current = false;
+              setManualCaptureRequested(false);
+              setErrorMsg('Multiple faces detected — ensure only one person is in frame.');
+            }
           } else {
             const pq = out.poseAndQuality;
             // Exponential smoothing prevents single-frame landmark jitter
             const rawScreenSignedYaw = mirrorPreview ? pq.yawDeg : -pq.yawDeg;
-            smoothedYaw =
-              smoothedYaw === null
+            smoothedYawRef.current =
+              smoothedYawRef.current === null
                 ? rawScreenSignedYaw
-                : smoothedYaw * 0.45 + rawScreenSignedYaw * 0.55;
+                : smoothedYawRef.current * 0.4 + rawScreenSignedYaw * 0.6;
+            const smoothedYaw = smoothedYawRef.current;
 
             const yawFromCenter =
               currentPoseIndex === 0
@@ -299,16 +285,13 @@ export function FaceEnrollmentModal({
             }
 
             // Brief pause immediately after capturing a pose so user gets clear feedback
-            if (now < transitionCooldownUntilRef.current) {
+            if (!isManual && now < transitionCooldownUntilRef.current) {
               poseHoldFrames = 0;
               setInTargetZone(false);
-            } else if (pq.qualityIssue) {
+            } else if (!isManual && pq.qualityIssue) {
               poseHoldFrames = 0;
               setInTargetZone(false);
               setLiveHint(pq.qualityIssue);
-            } else if (!out.embedding) {
-              setInTargetZone(false);
-              setLiveHint('Aligning facial landmarks…');
             } else {
               // Strict signed direction verification:
               //   yawFromCenter < 0 => Turned LEFT (toward ← on screen)
@@ -327,30 +310,30 @@ export function FaceEnrollmentModal({
                   guidanceHint = 'Level your chin to look straight at the camera';
                 }
               } else if (targetPose.id === 'left') {
-                if (yawFromCenter <= -10 && yawFromCenter >= -40) {
+                if (yawFromCenter <= -8 && yawFromCenter >= -42) {
                   angleMatches = true;
-                } else if (yawFromCenter < -40) {
+                } else if (yawFromCenter < -42) {
                   guidanceHint = 'Turned a bit too far left — bring slightly back toward screen';
                 } else if (yawFromCenter >= 8) {
                   guidanceHint = 'You turned right — turn your chin toward the LEFT arrow (←)';
                 } else {
-                  const needed = Math.max(1, Math.round(10 + yawFromCenter));
+                  const needed = Math.max(1, Math.round(8 + yawFromCenter));
                   guidanceHint = `Turn slightly more LEFT (← ${needed}° more)`;
                 }
               } else if (targetPose.id === 'right') {
-                if (yawFromCenter >= 10 && yawFromCenter <= 40) {
+                if (yawFromCenter >= 8 && yawFromCenter <= 42) {
                   angleMatches = true;
-                } else if (yawFromCenter > 40) {
+                } else if (yawFromCenter > 42) {
                   guidanceHint = 'Turned a bit too far right — bring slightly back toward screen';
                 } else if (yawFromCenter <= -8) {
                   guidanceHint = 'Now turn across center toward the RIGHT arrow (→)';
                 } else {
-                  const needed = Math.max(1, Math.round(10 - yawFromCenter));
+                  const needed = Math.max(1, Math.round(8 - yawFromCenter));
                   guidanceHint = `Turn slightly more RIGHT (${needed}° more →)`;
                 }
               }
 
-              if (manualCaptureRef.current) {
+              if (isManual) {
                 angleMatches = true;
               }
 
@@ -362,10 +345,24 @@ export function FaceEnrollmentModal({
               } else {
                 poseHoldFrames++;
                 setLiveHint(
-                  `Hold steady… capturing ${targetPose.label} (${poseHoldFrames}/${REQUIRED_HOLD_FRAMES})`
+                  `Hold steady… capturing ${targetPose.label} (${Math.min(poseHoldFrames, REQUIRED_HOLD_FRAMES)}/${REQUIRED_HOLD_FRAMES})`
                 );
 
-                if (poseHoldFrames >= REQUIRED_HOLD_FRAMES || manualCaptureRef.current) {
+                if (poseHoldFrames >= REQUIRED_HOLD_FRAMES || isManual) {
+                  if (!out.embedding) {
+                    if (isManual) {
+                      manualCaptureRef.current = false;
+                      setManualCaptureRequested(false);
+                      setErrorMsg(
+                        pq.qualityIssue
+                          ? `Cannot capture yet: ${pq.qualityIssue}`
+                          : 'Hold steady for a moment and try capturing again.'
+                      );
+                    }
+                    // Otherwise wait for next tick with needEmbedding=true
+                    return;
+                  }
+
                   manualCaptureRef.current = false;
                   setManualCaptureRequested(false);
                   poseHoldFrames = 0;
@@ -397,7 +394,7 @@ export function FaceEnrollmentModal({
                   );
 
                   playKioskFeedbackSound('duplicate');
-                  transitionCooldownUntilRef.current = performance.now() + 650;
+                  transitionCooldownUntilRef.current = performance.now() + 350;
                   setErrorMsg(null);
                   setInTargetZone(false);
 
@@ -452,68 +449,9 @@ export function FaceEnrollmentModal({
     Math.min(96, 50 + (liveYawDelta / 40) * 46)
   );
 
-  const handleSaveAlternativePinOnly = async () => {
+  const handleSaveTemplate = async () => {
     const supabase = getSupabaseClient();
     if (!supabase) return;
-
-    if (!altPin || !/^\d{4,6}$/.test(altPin.trim())) {
-      setErrorMsg('Enter a 4 to 6 digit numeric PIN to enable PIN-only alternative check-in.');
-      return;
-    }
-
-    setSaving(true);
-    setErrorMsg(null);
-    try {
-      const pinHash = await hashPinCode(altPin.trim(), `${activeGym.id}:${member.id}`);
-      const { error } = await supabase.from('member_biometric_consents').upsert(
-        {
-          gym_id: activeGym.id,
-          member_id: member.id,
-          consent_granted: false,
-          consent_version: 'v1.0',
-          consent_method: 'revoked',
-          consented_by_note: 'Opted for alternative Member ID + PIN check-in (no biometric scan)',
-          recorded_by: user?.id ?? null,
-          revoked_at: new Date().toISOString(),
-          alternative_pin_hash: pinHash,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'gym_id,member_id' }
-      );
-
-      if (error) throw error;
-      await onCompleted();
-      dialogRef.current?.close();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save alternative PIN.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleProceedToCapture = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!biometricKeyUnlocked || !biometricPassphrase) {
-      setErrorMsg('Unlock the Gym Biometric Vault on the dashboard first.');
-      return;
-    }
-    if (!consentChecked) {
-      setErrorMsg(
-        'Explicit member consent is required before scanning facial biometrics. Alternatively, configure an Alternative PIN below.'
-      );
-      return;
-    }
-    if (altPin.trim() && !/^\d{4,6}$/.test(altPin.trim())) {
-      setErrorMsg('Optional Alternative Check-In PIN must be 4 to 6 digits.');
-      return;
-    }
-    setErrorMsg(null);
-    setStep('capture');
-  };
-
-  const handleEncryptAndSaveTemplate = async () => {
-    const supabase = getSupabaseClient();
-    if (!supabase || !biometricPassphrase) return;
     if (capturedEmbeddings.length < 3) {
       setErrorMsg('Please complete all 3 pose captures first.');
       return;
@@ -529,47 +467,16 @@ export function FaceEnrollmentModal({
     setErrorMsg(null);
 
     try {
-      const pinHash =
-        altPin.trim().length >= 4
-          ? await hashPinCode(altPin.trim(), `${activeGym.id}:${member.id}`)
-          : existingConsent?.alternative_pin_hash ?? null;
+      const normalizedPoses = capturedEmbeddings.map((p) => l2Normalize(p));
+      const centroid = computeNormalizedCentroid(normalizedPoses);
 
-      // 1. Record explicit biometric consent first (enforced by Postgres trigger!)
-      const { error: consentErr } = await supabase.from('member_biometric_consents').upsert(
-        {
-          gym_id: activeGym.id,
-          member_id: member.id,
-          consent_granted: true,
-          consent_version: 'v1.0',
-          consent_method: consentMethod,
-          consented_by_note: consentNote.trim() || null,
-          recorded_by: user?.id ?? null,
-          granted_at: new Date().toISOString(),
-          revoked_at: null,
-          alternative_pin_hash: pinHash,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'gym_id,member_id' }
-      );
-      if (consentErr) throw consentErr;
-
-      // 2. Encrypt 512-D embeddings on-device with AES-256-GCM + AAD (gym_id, member_id)
-      const encryptedPayload = await encryptBiometricTemplate({
-        poses: capturedEmbeddings,
-        passphrase: biometricPassphrase,
-        gymId: activeGym.id,
-        memberId: member.id,
-      });
-
-      // 3. Upsert encrypted template ciphertext to Supabase
+      // Save 512-D embeddings directly to Supabase
       const { error: tplErr } = await supabase.from('member_face_templates').upsert(
         {
           gym_id: activeGym.id,
           member_id: member.id,
-          encrypted_embedding: encryptedPayload.encrypted_embedding,
-          encryption_iv: encryptedPayload.encryption_iv,
-          encryption_salt: encryptedPayload.encryption_salt,
-          key_fingerprint: encryptedPayload.key_fingerprint,
+          poses: normalizedPoses.map((p) => Array.from(p)),
+          centroid: Array.from(centroid),
           model_version: 'mobilefacenet_arcface_512_v1',
           sample_count: capturedEmbeddings.length,
           quality_score: Number(Math.max(0.75, liveQuality).toFixed(4)),
@@ -604,7 +511,13 @@ export function FaceEnrollmentModal({
       await onCompleted();
       dialogRef.current?.close();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save encrypted facial template.');
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && 'message' in err
+            ? String((err as { message: unknown }).message)
+            : 'Failed to save encrypted facial template.';
+      setErrorMsg(msg);
     } finally {
       setSaving(false);
     }
@@ -630,149 +543,7 @@ export function FaceEnrollmentModal({
         </button>
       </div>
 
-      {step === 'consent' ? (
-        <form onSubmit={handleProceedToCapture} className="dialog-body">
-          <div className="consent-box">
-            <div className="consent-box-title">
-              <ShieldCheck size={20} aria-hidden="true" />
-              <strong>Member Biometric Privacy &amp; Consent Notice (v1.0)</strong>
-            </div>
-            <ul>
-              <li>
-                Face images are converted <strong>on-device</strong> into a 512-dimension mathematical
-                vector and encrypted locally using <strong>AES-256-GCM</strong> before storage.
-              </li>
-              <li>
-                Used exclusively for hands-free attendance check-in at <strong>{activeGym.name}</strong>.
-              </li>
-              <li>
-                Participation is voluntary — members may revoke consent at any time (which
-                immediately purges their encrypted template) and check in using a Member ID + PIN.
-              </li>
-            </ul>
-
-            <div className="checkbox-inline consent-confirm">
-              <input
-                id={consentCheckId}
-                name="consent_granted"
-                type="checkbox"
-                checked={consentChecked}
-                onChange={(e) => setConsentChecked(e.target.checked)}
-              />
-              <label htmlFor={consentCheckId}>
-                <strong>{fullName}</strong> has been informed and explicitly consents to biometric
-                facial attendance enrollment.
-              </label>
-            </div>
-          </div>
-
-          <fieldset className="form-fieldset">
-            <legend>Consent Verification Method</legend>
-            <div className="radio-group">
-              <div className="checkbox-inline">
-                <input
-                  id={methodAdminId}
-                  type="radio"
-                  name="consent_method"
-                  value="in_person_admin"
-                  checked={consentMethod === 'in_person_admin'}
-                  onChange={() => setConsentMethod('in_person_admin')}
-                />
-                <label htmlFor={methodAdminId}>In-person verbal/screen consent verified by staff</label>
-              </div>
-              <div className="checkbox-inline">
-                <input
-                  id={methodSignedId}
-                  type="radio"
-                  name="consent_method"
-                  value="member_signed"
-                  checked={consentMethod === 'member_signed'}
-                  onChange={() => setConsentMethod('member_signed')}
-                />
-                <label htmlFor={methodSignedId}>Signed written / digital membership consent form</label>
-              </div>
-            </div>
-          </fieldset>
-
-          <div className="form-grid-2">
-            <div className="field">
-              <label htmlFor={pinId}>Optional Alternative Check-In PIN (4–6 digits)</label>
-              <input
-                id={pinId}
-                name="alternative_pin"
-                type="text"
-                inputMode="numeric"
-                pattern="\d{4,6}"
-                maxLength={6}
-                value={altPin}
-                onChange={(e) => setAltPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="e.g. 4829"
-                autoComplete="off"
-              />
-              <span className="field-hint">
-                Allows kiosk check-in via Member #{member.member_id} + PIN without camera.
-              </span>
-            </div>
-
-            <div className="field">
-              <label htmlFor={noteId}>Consent Audit Note (optional)</label>
-              <input
-                id={noteId}
-                name="consent_note"
-                type="text"
-                value={consentNote}
-                onChange={(e) => setConsentNote(e.target.value)}
-                placeholder="e.g. Front desk onboarding"
-              />
-            </div>
-          </div>
-
-          <div className="checkbox-inline">
-            <input
-              id={avatarCheckId}
-              name="update_avatar"
-              type="checkbox"
-              checked={updateAvatarPhoto}
-              onChange={(e) => setUpdateAvatarPhoto(e.target.checked)}
-            />
-            <label htmlFor={avatarCheckId}>
-              Save portrait photo during enrollment for Kiosk check-in welcome card
-            </label>
-          </div>
-
-          {errorMsg && (
-            <div className="alert-banner alert-danger" role="alert">
-              {errorMsg}
-            </div>
-          )}
-
-          <div className="dialog-footer">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={saving}
-              onClick={handleSaveAlternativePinOnly}
-            >
-              <KeyRound size={16} aria-hidden="true" />
-              Opt Out of Face &amp; Save PIN Only
-            </button>
-            <div className="footer-right">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => dialogRef.current?.close()}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="btn btn-primary">
-                <Camera size={16} aria-hidden="true" />
-                Continue to Face Scan
-              </button>
-            </div>
-          </div>
-        </form>
-      ) : (
-        <div className="dialog-body">
+      <div className="dialog-body">
           <div className="enrollment-scanner-layout">
             <div className="enrollment-video-box">
               <video
@@ -912,6 +683,19 @@ export function FaceEnrollmentModal({
             </div>
           </div>
 
+          <div className="checkbox-inline">
+            <input
+              id={avatarCheckId}
+              name="update_avatar"
+              type="checkbox"
+              checked={updateAvatarPhoto}
+              onChange={(e) => setUpdateAvatarPhoto(e.target.checked)}
+            />
+            <label htmlFor={avatarCheckId}>
+              Save portrait photo during enrollment for Kiosk check-in welcome card
+            </label>
+          </div>
+
           {errorMsg && (
             <div className="alert-banner alert-danger" role="alert">
               {errorMsg}
@@ -919,9 +703,7 @@ export function FaceEnrollmentModal({
           )}
 
           <div className="dialog-footer">
-            <button type="button" className="btn btn-ghost" onClick={() => setStep('consent')}>
-              Back to Consent
-            </button>
+            <div />
             <div className="footer-right">
               <button
                 type="button"
@@ -934,15 +716,14 @@ export function FaceEnrollmentModal({
                 type="button"
                 className="btn btn-primary"
                 disabled={capturedEmbeddings.length < 3 || saving}
-                onClick={handleEncryptAndSaveTemplate}
+                onClick={handleSaveTemplate}
               >
                 <UserCheck size={17} aria-hidden="true" />
-                {saving ? 'Encrypting & Saving…' : 'Encrypt (AES-256) & Save Template'}
+                {saving ? 'Saving…' : 'Save Face Template'}
               </button>
             </div>
           </div>
         </div>
-      )}
     </dialog>
   );
 }

@@ -10,6 +10,13 @@ export interface Gym {
   created_at: string;
 }
 
+export interface GymSettingsBranding {
+  gym_id: string;
+  name: string | null;
+  logo_url: string | null;
+  theme_accent: string | null;
+}
+
 export interface Plan {
   id: string;
   gym_id: string;
@@ -39,29 +46,12 @@ export interface Member {
   created_at: string;
 }
 
-export interface MemberBiometricConsent {
-  id: string;
-  gym_id: string;
-  member_id: string;
-  consent_granted: boolean;
-  consent_version: string;
-  consent_method: 'in_person_admin' | 'member_signed' | 'revoked';
-  consented_by_note: string | null;
-  recorded_by: string | null;
-  granted_at: string | null;
-  revoked_at: string | null;
-  alternative_pin_hash: string | null;
-  updated_at: string;
-}
-
 export interface MemberFaceTemplateRow {
   id: string;
   gym_id: string;
   member_id: string;
-  encrypted_embedding: string;
-  encryption_iv: string;
-  encryption_salt: string;
-  key_fingerprint: string;
+  poses: number[][];
+  centroid: number[];
   model_version: string;
   sample_count: number;
   quality_score: number | null;
@@ -76,11 +66,7 @@ export interface FaceKioskSettings {
   prevent_same_day_duplicate: boolean;
   match_threshold: number;
   liveness_strictness: LivenessStrictness;
-  kiosk_exit_pin_hash: string | null;
-  key_verification_cipher: string | null;
-  key_verification_iv: string | null;
-  key_verification_salt: string | null;
-  key_fingerprint: string | null;
+  kiosk_exit_pin: string | null;
   updated_at: string;
 }
 
@@ -113,12 +99,15 @@ export interface DecryptedMemberTemplate {
 
 export interface AttendanceRpcResult {
   allowed: boolean;
+  action?: 'checked_in' | 'checked_out';
   reason?: 'expired' | 'frozen' | 'duplicate_checkin' | 'member_not_found' | string;
   duplicate?: boolean;
   already_synced?: boolean;
   existing_check_in?: string;
+  existing_check_out?: string;
   attendance_id?: string;
   check_in?: string;
+  check_out?: string;
   member_name?: string;
   member_status?: MemberStatus | string;
   plan_expires_on?: string | null;
