@@ -77,6 +77,8 @@ export interface AttendanceLog {
   person_name: string | null;
   check_in: string;
   check_out: string | null;
+  login_time?: string | null;
+  logout_time?: string | null;
   date: string;
   created_at: string;
   gym_id: string;

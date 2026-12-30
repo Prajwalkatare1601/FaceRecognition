@@ -137,7 +137,7 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
       (a) => a.date === todayIso && a.person_type === 'member' && Boolean(a.check_in)
     );
     const inGym = todaysMemberLogs.filter(
-      (a) => !a.check_out && a.status !== 'checked_out'
+      (a) => !a.check_out && !a.logout_time && a.status !== 'logged_out'
     ).length;
     return {
       todayCheckIns: todaysMemberLogs.length,
@@ -674,11 +674,11 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                             <td>
                               {m.last_visit
                                 ? new Date(m.last_visit).toLocaleString([], {
-                                    month: 'short',
-                                    day: 'numeric',
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
                                 : '—'}
                             </td>
                             <td>
@@ -826,7 +826,7 @@ export function AdminDashboard({ onLaunchKiosk }: AdminDashboardProps): React.JS
                         </tr>
                       ) : (
                         filteredAttendance.map((log) => {
-                          const isCheckedOut = Boolean(log.check_out) || log.status === 'checked_out';
+                          const isCheckedOut = Boolean(log.check_out || log.logout_time) || log.status === 'logged_out';
                           return (
                             <tr key={log.id}>
                               <th scope="row">{log.person_name ?? log.person_id}</th>

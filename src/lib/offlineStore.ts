@@ -279,14 +279,6 @@ export async function validateAndRecordAttendance(params: {
     effectiveStatus = 'expired';
   }
 
-  if (effectiveStatus === 'expired') {
-    return {
-      outcome: 'expired',
-      effectiveStatus: 'expired',
-      message: `Membership expired${member.plan_expires_on ? ` on ${member.plan_expires_on}` : ''}. Please renew at reception.`,
-    };
-  }
-
   if (effectiveStatus === 'frozen') {
     return {
       outcome: 'frozen',
@@ -371,7 +363,10 @@ export async function validateAndRecordAttendance(params: {
           outcome: 'checked_in',
           checkInTime: rpc.check_in ?? checkInDisplay,
           effectiveStatus: rpc.member_status ?? effectiveStatus,
-          message: `Checked in at ${rpc.check_in ?? checkInDisplay}`,
+          message:
+            (rpc.member_status ?? effectiveStatus) === 'expired'
+              ? `Checked in at ${rpc.check_in ?? checkInDisplay} (Membership expired — please contact member for renewal!)`
+              : `Checked in at ${rpc.check_in ?? checkInDisplay}`,
         };
       }
 

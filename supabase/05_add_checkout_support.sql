@@ -1,6 +1,6 @@
 -- Migration: Add automatic check-out support after a minimum of 5 minutes
 -- If a member is currently logged_in today (check_out IS NULL) and scans again
--- >= 5 minutes after check-in, update the existing row to status = 'checked_out'.
+-- >= 5 minutes after check-in, update the existing row to status = 'logged_out'.
 
 CREATE OR REPLACE FUNCTION public.record_verified_attendance(
   p_gym_id uuid,
@@ -70,7 +70,12 @@ BEGIN
     v_effective_status := 'expired';
   END IF;
 
-  IF v_effective_status NOT IN ('active', 'trial') THEN
+  v_time_text := COALESCE(
+    NULLIF(trim(p_check_in_display), ''),
+    to_char(p_occurred_at AT TIME ZONE 'Asia/Kolkata', 'HH12:MI AM')
+  );
+
+  IF v_effective_status NOT IN ('active', 'trial', 'expired') THEN
     RETURN jsonb_build_object(
       'allowed', false,
       'reason', v_effective_status,
@@ -79,11 +84,6 @@ BEGIN
       'plan_expires_on', v_member.plan_expires_on
     );
   END IF;
-
-  v_time_text := COALESCE(
-    NULLIF(trim(p_check_in_display), ''),
-    to_char(p_occurred_at AT TIME ZONE 'Asia/Kolkata', 'HH12:MI AM')
-  );
 
   SELECT * INTO v_settings
   FROM public.face_kiosk_settings
@@ -116,7 +116,8 @@ BEGIN
         UPDATE public.attendance_logs
         SET
           check_out = v_time_text,
-          status = 'checked_out'
+          logout_time = v_time_text,
+          status = 'logged_out'
         WHERE id = v_existing.id;
 
         UPDATE public.members
@@ -177,6 +178,52 @@ BEGIN
   UPDATE public.members
   SET last_visit = GREATEST(COALESCE(last_visit, p_occurred_at), p_occurred_at)
   WHERE id = p_member_id AND gym_id = p_gym_id;
+
+  -- Allow expired member check-in, log attendance, and notify both owner & receptionist
+  -- (deduplicated per member for 5 minutes to avoid duplicate alerts)
+  IF v_effective_status = 'expired' AND NOT EXISTS (
+    SELECT 1
+    FROM public.notifications n
+    WHERE n.gym_id = p_gym_id
+      AND n.member_id = p_member_id
+      AND n.type = 'attendance'
+      AND n.severity = 'danger'
+      AND n.title LIKE 'Expired Member Check-in:%'
+      AND n.created_at >= (NOW() - interval '5 minutes')
+  ) THEN
+    INSERT INTO public.notifications (
+      gym_id,
+      member_id,
+      type,
+      title,
+      message,
+      severity,
+      time,
+      read
+    )
+    VALUES (
+      p_gym_id,
+      p_member_id,
+      'attendance',
+      'Expired Member Check-in: ' || COALESCE(NULLIF(trim(v_full_name), ''), 'Member'),
+      COALESCE(NULLIF(trim(v_full_name), ''), 'A member')
+        || ' checked in at ' || v_time_text
+        || CASE COALESCE(p_verification_method, 'face_ai')
+             WHEN 'face_ai' THEN ' via Face AI'
+             WHEN 'member_pin' THEN ' via Kiosk PIN'
+             ELSE ''
+           END
+        || ', but membership expired'
+        || CASE
+             WHEN v_member.plan_expires_on IS NOT NULL THEN ' on ' || to_char(v_member.plan_expires_on, 'YYYY-MM-DD')
+             ELSE ''
+           END
+        || '. Please renew at reception.',
+      'danger',
+      NOW(),
+      FALSE
+    );
+  END IF;
 
   RETURN jsonb_build_object(
     'allowed', true,
